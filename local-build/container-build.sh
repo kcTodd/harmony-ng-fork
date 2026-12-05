@@ -1,0 +1,56 @@
+#!/bin/bash
+# Runs inside the build container, with the repository mounted at /src.
+# Usage: container-build.sh [all|hub|remote|webui|kernel]   (default: all)
+# Follows the build order of the README ("Building from Source"). Unlike build/ci_build_all.sh it
+# does not rewrite VERSION, so the working tree stays clean apart from ignored build output.
+set -euo pipefail
+SRC="${SRC:-/src}"
+cd "$SRC"
+git config --global --add safe.directory "$SRC"
+
+# Toolchains live in the image; build scripts look for them under build/toolchains.
+mkdir -p build/toolchains
+for t in "${TOOLCHAINS_DIR:-/opt/toolchains}"/*; do
+    ln -sfn "$t" "build/toolchains/$(basename "$t")"
+done
+
+# shellcheck disable=SC1091
+source "${EMSDK_DIR:-/opt/emsdk}"/emsdk_env.sh >/dev/null 2>&1
+chmod +x build/*.sh tools/remote_render/build.sh
+
+what="${1:-all}"
+step() { echo; echo "===== $* ====="; }
+
+build_remote() { step "Remote binaries (ARM)"; ./build/compile_all.sh remote; }
+build_hub() {
+    step "Hub binaries (MIPS)"; ./build/compile_all.sh all
+    step "Static hub_util for install_kernel6.py"; LINK=static ./build/compile_all.sh util
+}
+build_kernel() {
+    step "Root file system parts"
+    ./build/compile_all.sh util
+    ./build/build_busybox.sh mips
+    ./build/build_minimal_dropbear.sh
+    bash build/build_wpa_supplicant.sh
+    bash build/build_bluez_tools.sh
+    bash build/build_e2fsprogs.sh
+    step "Linux 6.18 kernel"; WORK="$SRC"/build/tmp/kwork bash build/build_kernel6.sh
+    step "Root file system image"; STAGE="$SRC"/build/tmp/rootfs6 bash build/build_rootfs6.sh
+}
+build_webui() {
+    step "Remote screen renderer (WebAssembly)"
+    tools/remote_render/build.sh --wasm android-app/public/assets
+    step "Web UI (legacy)"
+    (cd android-app && npm ci)
+    python3 build/build_webui.py --ui legacy
+}
+
+case "$what" in
+    all) build_remote; build_hub; build_kernel; build_webui ;;
+    remote) build_remote ;;
+    hub) build_hub ;;
+    kernel) build_kernel ;;
+    webui) build_webui ;;
+    *) echo "unknown target: $what (all|hub|remote|webui|kernel)" >&2; exit 2 ;;
+esac
+echo; echo "[+] Build '$what' finished. Output: build/output/ and payload/www/"
