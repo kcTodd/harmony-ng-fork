@@ -35,6 +35,9 @@ RUN mkdir -p /opt/toolchains /opt/kbuild6 && cd /tmp \
     && tar -xjf arm.tar.bz2 -C /opt/toolchains && rm arm.tar.bz2 \
     && curl -fsSL -o "/opt/kbuild6/linux-${KVER}.tar.xz" "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${KVER}.tar.xz"
 
+# depmod (kmod), which build_kernel6.sh runs as /sbin/depmod for the module sets
+RUN apt-get update && apt-get install -y --no-install-recommends kmod && rm -rf /var/lib/apt/lists/*
+
 ENV KERNEL_TARBALL=/opt/kbuild6/linux-${KVER}.tar.xz
 COPY container-build.sh /usr/local/bin/container-build.sh
 RUN chmod +x /usr/local/bin/container-build.sh

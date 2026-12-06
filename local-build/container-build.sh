@@ -16,7 +16,6 @@ done
 
 # shellcheck disable=SC1091
 source "${EMSDK_DIR:-/opt/emsdk}"/emsdk_env.sh >/dev/null 2>&1
-chmod +x build/*.sh tools/remote_render/build.sh
 
 what="${1:-all}"
 step() { echo; echo "===== $* ====="; }
