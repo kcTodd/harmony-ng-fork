@@ -38,8 +38,11 @@ build_kernel() {
     bash build/build_wpa_supplicant.sh
     bash build/build_bluez_tools.sh
     bash build/build_e2fsprogs.sh
-    step "Linux 6.18 kernel"; WORK="$SRC"/build/tmp/kwork bash build/build_kernel6.sh
-    step "Root file system image"; STAGE="$SRC"/build/tmp/rootfs6 bash build/build_rootfs6.sh
+    # Both work folders stay in the container, not under the mounted repository: a Mac's disk
+    # ignores case and would merge kernel sources such as xt_DSCP.c and xt_dscp.c, and Finder
+    # can drop a .DS_Store into the folder while the script deletes it.
+    step "Linux 6.18 kernel"; WORK=/var/tmp/kwork bash build/build_kernel6.sh
+    step "Root file system image"; STAGE=/var/tmp/rootfs6 bash build/build_rootfs6.sh
 }
 build_webui() {
     step "Remote screen renderer (WebAssembly)"
