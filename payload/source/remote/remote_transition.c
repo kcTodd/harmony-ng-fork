@@ -28,6 +28,7 @@ screen_place_t screen_place(void) {
         case VIEW_DEVICES:    p.section = SECTION_HOME; p.depth = 1; break;
         case VIEW_NUMPAD:     p.section = SECTION_HOME; p.depth = 2; break;
         case VIEW_GESTURES:   p.section = SECTION_HOME; p.depth = 2; break;
+        case VIEW_FAVORITES:  p.section = SECTION_HOME; p.depth = 3; break; /* after the number pad */
         case VIEW_DEVICE_BROWSER:
             p.section = SECTION_DEVICES;
             p.depth = g_browse_dev >= 0 ? 1 : 0;
@@ -37,7 +38,7 @@ screen_place_t screen_place(void) {
             p.section = SECTION_SETTINGS;
             p.id = (int)g_settings_subview;
             p.depth = g_settings_subview == SETTINGS_VIEW_CATEGORIES ? 0
-                    : (g_settings_subview == SETTINGS_VIEW_REBOOT || g_settings_subview == SETTINGS_VIEW_FACTORY_RESET ||
+                    : (g_settings_subview == SETTINGS_VIEW_THEME_SCHEDULE || g_settings_subview == SETTINGS_VIEW_REBOOT || g_settings_subview == SETTINGS_VIEW_FACTORY_RESET ||
                        g_settings_subview == SETTINGS_VIEW_SUSPEND) ? 2 : 1;
             break;
         case VIEW_PAIRING:    p.section = SECTION_SETTINGS; p.depth = 2; p.id = 100; break;

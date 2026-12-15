@@ -3,13 +3,12 @@
 The new Harmony-NG interface (roadmap phase 5, task 5.2). It is plain Svelte 5 + Vite +
 TypeScript — not SvelteKit — so it builds to static files the Hub can serve itself.
 
-This first lot is the skeleton only: the app name, the domain layout, the tooling and the
-size budget. Design tokens, base components, i18n, the router and the services land on top of
-it in later lots.
+Shared building blocks live under `src/lib/` — design tokens, i18n, router, Hub services and
+reusable components — and the destination screens live under `src/features/`.
 
 ## Requirements
 
-- Node.js 22.12 or newer.
+- Node.js `^22.22.2 || ^24.15.0 || >=26`, the floor of jsdom, Vitest and ESLint.
 
 ## Scripts
 
@@ -21,13 +20,15 @@ Run every command from `app/ui`.
 | `npm run build`        | Production build into `dist/`.                                       |
 | `npm run preview`      | Serves `dist/` locally (build first).                                |
 | `npm run check`        | Type checks Svelte and TypeScript sources (`svelte-check` + `tsc`).  |
+| `npm run i18n:check`   | Checks the six catalogues against English (keys, placeholders).      |
 | `npm run lint`         | ESLint, flat config with typescript-eslint and eslint-plugin-svelte. |
 | `npm run format`       | Formats the tree with Prettier.                                      |
 | `npm run format:check` | Fails when a file is not formatted.                                  |
 | `npm test`             | Component tests with Vitest and Testing Library in jsdom.            |
 | `npm run test:watch`   | Component tests in watch mode.                                       |
 | `npm run test:e2e`     | Playwright smoke test against `vite preview` (build first).          |
-| `npm run size`         | Size budget check on `dist/` (build first).                          |
+| `npm run size`         | Size budgets (first load, whole app) on `dist/` (build first).       |
+| `npm run i18n:check`   | Checks the six catalogues against English; lists machine texts.      |
 
 Playwright needs its Chromium once on a development machine:
 
@@ -35,22 +36,52 @@ Playwright needs its Chromium once on a development machine:
 npx playwright install chromium
 ```
 
+To run on an installed Google Chrome instead, as the CI does on the GitHub runner image (no
+browser download), set `E2E_BROWSER_CHANNEL=chrome`.
+
 The end-to-end test starts `vite preview` on port 4173 itself, so run `npm run build` before
 `npm run test:e2e`.
 
+## Browser support
+
+`vite.config.ts` pins `build.target` to Vite 8's `baseline-widely-available` default: Chrome and
+Edge 111, Firefox 114, Safari 16.4 and iOS 16.4. That keeps the build usable on the "phone from
+2018" of `docs/UI_DESIGN.md` section 16. Moving the target is a decision, not a side effect of a
+Vite upgrade.
+
 ## Size budget
 
-`npm run size` gzips every file in `dist/` (level 9), prints a table and fails when the total
-goes over **250 KiB** (256 000 bytes), the budget of `docs/UI_DESIGN.md` section 16. When a
-change makes the bundle grow, the report says why before it is merged.
+`npm run size` gzips every file in `dist/` (level 9), prints a table and checks the two budgets
+of `docs/UI_DESIGN.md` section 16:
+
+- **first load, 250 KiB**: `index.html`, the scripts, preloads and stylesheets it loads, and the
+  largest translation (the chunk Vite names after `src/lib/i18n/locales/<code>.ts`), the most a
+  browser fetches before the Remote tab works;
+- **whole app, 500 KiB**: every file in `dist/`, every translation included, what the Hub's image
+  carries.
+
+The table marks the first-load files. When a change makes the bundle grow, the report says why
+before it is merged.
 
 ## Offline rule
 
 Nothing is loaded from the internet to draw a screen: no CDN, no web font, no external icon
-service. Everything the UI needs ships in the Hub's image. A feature that genuinely needs the
+service. Icons are Phosphor's SVG paths, bundled with the screens that use them
+(`src/lib/icons`), and the build writes the bundled packages' licences to `dist/licenses.txt`.
+Everything the UI needs ships in the Hub's image. A feature that genuinely needs the
 internet (code database search, plugin marketplace) says so and fetches only when used.
 
+The `Content-Security-Policy` meta tag in `index.html` restricts code, styles and images to the
+same origin, with exceptions for `data:` images and inline styles. Connections allow `http:`,
+`https:`, `ws:` and `wss:` so the REST client and WebSocket can reach a configured Hub origin,
+including during development and multi-Hub switching. The offline rule above remains an
+application requirement; CSP does not restrict connections to local Hubs. Any additional CSP
+set by the Tauri shell is enforced together with this meta policy and can only restrict it
+further.
+
 ## Layout
+
+The planned layout, whose folders appear with the part that brings them:
 
 ```text
 src/
@@ -58,22 +89,34 @@ src/
     design/      design tokens and the primitives that consume them
     i18n/        translation catalogue and helpers
     router/      lazy router and routes
-    services/    Hub API, real-time state, auth, storage
+    services/    Hub API, real-time state, storage
     components/  reusable presentation components
+    util/        small shared helpers
   features/
     remote/      Remote destination
     activities/  Activities destination and editor
     devices/     Devices destination
     settings/    Settings destination
+    shell/       app shell: navigation, top bar, not found, dev gallery
   App.svelte
   main.ts
 ```
 
-`src/lib/<area>/README.md` says what belongs in each shared folder; each feature folder is
-empty until its lot.
+`src/lib/<area>/README.md` says what belongs in each shared folder. `main.ts` applies the theme
+and loads the language before mounting; the shell starts the Hub connection.
+
+## On the Hub
+
+The Hub serves this app at `/app/`, next to the legacy web UI at `/`, until it becomes the
+default. `build/build_webui.py`, `build/deploy_hub.py`, the release and the development builds
+build it into `payload/www/app` (gzipped), and the Hub installs it in `/cache/www/app`, whole: a
+web UI without it removes the Hub's. `/app`, and an address with a folder below `/app/`, are
+redirected to `/app/` because every asset URL is relative (`base: './'`); an address under
+`/app/` with no file name opens the app's page. The app calls the API of the Hub it is served
+from.
 
 ## Continuous integration
 
 `.github/workflows/app-ui.yml` runs only when `app/ui/**` or the workflow itself changes:
-`npm ci`, format check, lint, type check, component tests, build, size budget, then the
-Playwright smoke test.
+`npm ci`, format check, lint, translation check, type check, component tests, build, size
+budget, then the Playwright smoke test.

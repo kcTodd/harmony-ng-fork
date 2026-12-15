@@ -122,7 +122,7 @@ Dutch run 30% longer than English: no fixed-width labels.
 - **Radius:** 8 (chips, fields), 14 (keys, small cards), 20 (cards, list groups), 28 (sheets,
   dialogs), full (pills, round buttons, D-pad, OK, power).
 - **Spacing:** 4 px grid, steps 4 8 12 16 24 32 48. Page gutter 16 px on phones, 24 px from
-  600 px.
+  600 px wide and 480 px high.
 - **Touch targets:** 48 px minimum; remote keys 56 px or more; list rows 64 px or more.
 - **Depth:** surfaces are told apart by tone, not shadow. One shadow level only, for sheets,
   menus and snackbars. No glows, no gradients.
@@ -131,15 +131,15 @@ Dutch run 30% longer than English: no fixed-width labels.
 
 ### 6.1 Window sizes
 
-| Class | Width | Navigation | Content |
+| Class | Window | Navigation | Content |
 |---|---|---|---|
-| Compact | under 600 px | bottom bar, 80 px, four items with a pill on the selected one | one column |
-| Medium | 600 to 839 px | bottom bar | one column, max 720 px, centred |
-| Expanded | 840 px and up | rail on the left, 88 px, mark on top | list and detail side by side where it helps; from 1100 px the remote shows "More keys" in a panel beside it |
+| Compact | under 600 px, or under 480 px high | bottom bar, 80 px, four items with a pill on the selected one | one column |
+| Medium | 600 to 839 px, and at least 480 px high | bottom bar | one column, max 720 px, centred |
+| Expanded | 840 px and up, and at least 480 px high | rail on the left, 88 px, mark on top | list and detail side by side where it helps; from 1100 px the remote shows "More keys" in a panel beside it |
 
 Lists and forms are never wider than 720 px. The remote keypad is never wider than 440 px.
-Safe-area insets are respected on every edge. Landscape phones use the compact layout with the
-remote scaled to the height.
+Safe-area insets are respected on every edge. Landscape phones (under 480 px high) use the compact
+layout with the remote scaled to the height.
 
 ### 6.2 Tabs
 
@@ -302,7 +302,7 @@ A list of groups; each row has an icon tile, a title, one line of status and a c
 | Snackbar | inverse surface at the bottom; 4 s for information, 8 s with an action for errors |
 | Banner | full-width strip under the top bar for a standing condition: dry run on, Hub unreachable, update ready |
 | Progress | thin indeterminate bar under the top bar for saves; a stepped meter for runs with known length (update, Send all, RF update) |
-| Empty state | icon, one sentence, one button |
+| Empty state | icon, one sentence, one button (none on a sub-page when Back in the top bar is the way out) |
 | Remote keys | key, icon key, captioned key, D-pad ring and OK, rocker, colour key, number key |
 | Step list | rows with device, command and a state glyph, used by start, stop, repair and the dry run |
 | Command picker | sheet with device chips on top, a search field, the command list with a check on the current one; closes on pick |
@@ -329,8 +329,11 @@ A list of groups; each row has an icon tile, a title, one line of status and a c
 
 - A key fires when the finger lifts; sliding off cancels.
 - A key with a hold action fires that action after 500 ms instead and shows a small dot.
-- Volume, channel and D-pad fire on touch and repeat while held (start after 400 ms), ending on
-  lift or slide-off. The app sends press, hold and release so the Hub repeats natively.
+- Volume, channel and D-pad repeat while held: a press shorter than 400 ms is one tap on lift,
+  as any key; held longer, the app sends press, then a hold every 180 ms so the Hub repeats
+  natively, then release on lift or slide-off. A click stays one request, as in the legacy
+  remote, so network latency cannot stretch it: a Bluetooth key is down from its press to its
+  release, and an infrared code repeats until the release arrives.
 - Toggles (power, mute, play/pause) fire once however long they are held.
 - Feedback: the key brightens, the device vibrates briefly where it can, the status line shows
   what was sent. A failed send is a snackbar.
@@ -412,9 +415,10 @@ be left and returned to, and say plainly when the room will be interrupted.
 
 ## 14. Icons
 
-One outline icon set with a matching filled variant for the selected tab, under a licence that
-allows bundling (the set is chosen with upstream; Material Symbols is the default candidate),
-inlined as SVG paths. 24 px in rows and bars, 20 px in buttons. No emoji as icons: they differ
+Phosphor (MIT), at the version the remote themes pin (`@phosphor-icons/core` 2.1.1, discussion
+#433): regular in rows, bars and buttons, fill for the selected tab, inlined as SVG paths
+(`app/ui/src/lib/icons`). An icon Phosphor lacks, such as the remote control, is drawn for the
+app on the same grid (256 units, 16-unit stroke). 24 px in rows and bars, 20 px in buttons. No emoji as icons: they differ
 per platform and cannot be themed. Activity and device icons come from the existing icon
 picker, drawn in the same tile.
 
@@ -440,8 +444,10 @@ need USB or SSH and exist only in the desktop app.
 
 ## 16. Budget
 
-- Everything the web app needs is in the Hub's image: one page, one script, one stylesheet,
-  icons inline. Target: under 250 KB compressed for the whole app, measured at each release.
+- Everything the web app needs is in the Hub's image: one page, its scripts and stylesheets,
+  icons inline. Targets, compressed and checked on every change: under 250 KiB for the first
+  load (the page, what it loads and one translation), under 500 KiB for the whole app with
+  every translation.
 - Views load on demand; the Remote tab is usable before the Settings code is loaded.
 - No request to any host other than the Hub while drawing a screen. Features that need the
   internet (code database search, plugin marketplace) say so and fetch only when used.
@@ -483,7 +489,6 @@ The legacy web UI stays the default until the new app has every function it has,
 
 ## 19. Open questions
 
-- Icon set and its licence, to settle with upstream before step 1.
 - Whether the light theme is wanted in the first release or after step 6.
 - Signing: Windows (SignPath Foundation offers free signing to open-source projects), macOS and
   iOS (Apple developer account). Until then macOS builds are unsigned and documented.

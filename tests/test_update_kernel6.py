@@ -12,11 +12,20 @@ DoApplyKernel6: the whole "update.sh apply" in the sandbox of tests/test_update_
 6.18 Hub, after a kernel write that failed twice: the update fails (state failed, version not
 recorded, the services restart, the mark is set); the same version again, once the restarted
 daemon recorded it, runs and writes the kernel; an older release is still refused.
+
+ApplyKernel6Packages: the kernel module packages this Hub uses (docs/KERNEL_PACKAGES.md), of the
+new system's kernel build, fetched with the images and stored beside the running system's before
+the kernel is written; a usb-storage package that a Hub with its data on a stick needs and that
+cannot be fetched or stored stops the update before the kernel is written.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import pathlib
+import random
 import re
 import subprocess
 import sys
@@ -56,7 +65,9 @@ class ApplyKernel6(unittest.TestCase):
         stubs = {
             "uname": "echo 6.18.65-harmony",
             # CACHE_FREE KB free, less what a rootfs.sqfs.new in /cache takes
-            "df": f'free=${{CACHE_FREE:-4000}}; n="{r}/cache/kernel6/rootfs.sqfs.new"; '
+            # (/tmp, RAM: TMP_FREE KB)
+            "df": f'case "$*" in */cache*) ;; *) echo "Filesystem 1K-blocks Used Available"; echo "tmpfs 9 0 ${{TMP_FREE:-20000}}"; exit 0 ;; esac; '
+                  f'free=${{CACHE_FREE:-4000}}; n="{r}/cache/kernel6/rootfs.sqfs.new"; '
                   '[ -f "$n" ] && free=$((free - $(wc -c < "$n") / 1024)); '
                   'echo "Filesystem 1K-blocks Used Available"; echo "mtd:cache 5120 0 $free"',
             "killall": "exit 0",
@@ -82,22 +93,54 @@ class ApplyKernel6(unittest.TestCase):
             f": > '{r}/first_done'\n"
             "exit ${FLASH_RC:-0}\n")
         hub_util.chmod(0o755)
-        func = "".join(function_text(n) for n in ("kernel6_fetch", "kernel6_incomplete", "kernel6_not_written",
-                                                  "kernel6_flash", "apply_kernel6"))
-        func = re.sub(r"(?<![\w/.-])/(proc|cache|tmp|data)/", lambda m: f"{r}{m.group(0)}", func)
+        func = "".join(function_text(n) for n in ("flash_reserve_kb", "flash_free_kb", "flash_bytes", "icons_dest", "drop_icons",
+                                                  "kernel6_fetch", "kernel6_incomplete", "kernel6_not_written",
+                                                  "kernel_retry_early", "kernel6_flash", "stage_commit",
+                                                  "apply_kernel6", "stage_drop", "file_md5", "kpkg_name_ok",
+                                                  "kpkg_field", "kpkg_manifest_sha", "kpkg_flash_kb", "kpkg_wanted",
+                                                  "kpkg_adapter_on", "kpkg_wifi_24_fallback",
+                                                  "kpkg_manifest_kb", "kpkg_tmp_ok", "kpkg_stick",
+                                                  "kpkg_platform", "kpkg_required", "kpkg_pre_reboot_required", "kpkg_hint", "kpkg_release_has_build",
+                                                  "kpkg_stored", "kpkg_fetch", "kpkg_unpack", "kpkg_plan", "kpkg_drop",
+                                                  "kpkg_get", "kpkg_get_failed", "kpkg_bring_optional", "kpkg_prune",
+                                                  "kernel6_store", "room_need_kb",
+                                                  "kpkg_mark_synced"))
+        func = re.sub(r"(?<![\w/.-])/(proc|cache|tmp|data|etc|usr/lib/kernel6)/", lambda m: f"{r}{m.group(0)}", func)
         harness = f"""
 TMPDIR='{r}/tmpdir'
+STAGE_DIR='{r}/cache/kernel6/stage'
+TAR=tar
+KPKG_DIR='{r}/cache/kernel6/pkg'
+KPKG_INDEX='{r}/usr/lib/kernel6/kpkg.index'
+KPKG_WANTED_FILE='{r}/cache/kernel6/kpkg-wanted'
+KPKG_BUILD=$(tr -d '\r\n ' 2>/dev/null < '{r}/usr/lib/kernel6/kpkg.build')
 NEW_VER=9.9.9
 REPO=http://pkg.invalid
 TIMESTAMP=1
 HUB_UTIL='{r}/stub/hub_util'
-download_retry() {{ cp "{r}/serve/$(basename "${{1%%\\?*}}")" "$2"; }}
-verify_files() {{ [ "${{BAD_SIG:-}}" != 1 ]; }}
+K6_DEFER_KB=0
+K6_PF=v4
+install_room_kb() {{ echo 100; }}
+download_retry() {{ echo "${{1%%\\?*}}" >> '{r}/downloads'; cp "{r}/serve/$(basename "${{1%%\\?*}}")" "$2" 2>/dev/null; }}
+# as hub_util ota-verify for the files the manifest gives a SHA-256 (the images here have none)
+verify_files() {{
+  [ "${{BAD_SIG:-}}" != 1 ] || return 1
+  for _vf; do
+    _vs=$(kpkg_manifest_sha "${{_vf%%=*}}")
+    case "$_vf" in kernel6/harmony*) continue ;; esac
+    [ "$_vs" = "$(sha256sum "${{_vf#*=}}" | cut -d' ' -f1)" ] || return 1
+  done
+}}
 {func}
 kernel6_fetch
 f=$?
 echo "fetch=$f"
 [ $f = 0 ] || exit 0
+echo "room=$(room_need_kb pkg "" "")"
+kernel6_store
+s=$?
+echo "store=$s"
+[ $s = 0 ] || exit 0
 apply_kernel6
 echo "rc=$?"
 """
@@ -194,7 +237,9 @@ echo "rc=$?"
         # a power cut or kill -9 during the install leaves rootfs.sqfs.new (no EXIT trap): the
         # next update removes it before it measures the room
         (self.root / "cache/kernel6/rootfs.sqfs.new").write_bytes(b"S" * 200 * 1024)
-        out = self.run_it(CACHE_FREE="100")
+        # 400 KB free less the 200 KB copy: 200 KB, under the 322 KB the 2 KB image needs with the
+        # flash reserve (flash_reserve_kb, 256 KB); once the copy is removed 400 KB is enough
+        out = self.run_it(CACHE_FREE="400")
         self.assertIn("rc=0", out)
         self.assertEqual(self.staged().read_bytes(), b"R" * 2048)
 
@@ -262,6 +307,294 @@ echo "rc=$?"
         err = [l for l in out.splitlines() if l.startswith("[-]")]
         self.assertEqual(len(err), 1)
         self.assertIn("can be restarted", err[0])
+
+
+class ApplyKernel6Packages(ApplyKernel6):
+    """the ApplyKernel6 harness, with packages in the release and a Hub that uses them"""
+    BUILD = "0123456789abcdef"
+    NEW_BUILD = "fedcba9876543210"
+
+    def setUp(self):
+        super().setUp()
+        (self.root / "usr/lib/kernel6").mkdir(parents=True)
+        (self.root / "usr/lib/kernel6/kpkg.build").write_text(self.BUILD + "\n")
+        self.release(self.NEW_BUILD)
+
+    def release(self, build: str, builds: dict | None = None, platform: str = "v4", manifest_build: str | None = None):
+        """the release: kernel build `build`, its packages (builds: another build in a package's
+        PACKAGE file, platform: the packages' platform; the manifest always says v4)"""
+        import io
+        import tarfile
+        r = self.root
+        kid = ((build if manifest_build is None else manifest_build) + "\n").encode()
+        files = {"kernel6/harmony-hub-flash.uImage": {}, "kernel6/harmony-hub-rootfs.sqfs": {}}
+        if manifest_build != "":
+            files["kernel6/kbuild-id"] = {"size": len(kid), "sha256": hashlib.sha256(kid).hexdigest()}
+        for name in ("usb-storage", "usb-wifi"):
+            pb = (builds or {}).get(name, build)
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+                for path, data in ((("PACKAGE", f"name={name}\nbuild={pb}\nplatform={platform}\n".encode()),
+                                    (f"modules/kernel/{name}.ko", b"m" * 30000))):
+                    info = tarfile.TarInfo(path)
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+            (r / "serve" / f"{name}.tar.gz").write_bytes(buf.getvalue())
+            files[f"kernel6/pkg/{name}.tar.gz"] = {"size": len(buf.getvalue()),
+                                                   "sha256": hashlib.sha256(buf.getvalue()).hexdigest()}
+        (r / "tmpdir/manifest.json").write_text(json.dumps({"platform": "v4", "files": files}, indent=2))
+
+    def stick(self):
+        (self.root / "cache/kernel6/usb-storage").write_text("1234-abcd\n")
+
+    def switch(self):
+        (self.root / "data/harmony/ethernet.conf").write_text("USB_WIFI_ADAPTER=1\n")
+
+    def asked_for(self, name: str):
+        (self.root / "cache/kernel6/kpkg-wanted").write_text(name + "\n")
+
+    def installed(self, name: str, build: str | None = None, sha: str = ""):
+        d = self.root / "cache/kernel6/pkg" / (build or self.BUILD) / name
+        d.mkdir(parents=True)
+        (d / "PACKAGE").write_text(f"name={name}\nbuild={build or self.BUILD}\nplatform=v4\n")
+        if sha:
+            (d / ".sha256").write_text(sha + "\n")
+        return d
+
+    def new_pkg(self, name, build: str | None = None):
+        return self.root / "cache/kernel6/pkg" / (build or self.NEW_BUILD) / name
+
+    def downloads(self) -> str:
+        f = self.root / "downloads"
+        return f.read_text() if f.exists() else ""
+
+    def fail_unpack(self):
+        """tar -x to a folder fails, as with a full flash (the PACKAGE read with -O still works)"""
+        f = self.root / "stub/tar"
+        f.write_text('#!/bin/sh\ncase "$1" in -xzf) exit 1 ;; esac\nexec /usr/bin/tar "$@"\n')
+        f.chmod(0o755)
+
+    def test_required_packages_stored_with_the_image(self):
+        self.stick()
+        self.switch()
+        self.installed("usb-wifi")
+        out = self.run_it()
+        self.assertIn("rc=0", out)
+        for name in ("usb-storage", "usb-wifi"):
+            self.assertIn(f"build={self.NEW_BUILD}", (self.new_pkg(name) / "PACKAGE").read_text(), out)
+            self.assertLess(out.index(f"package {name} stored"), out.index("fetch=0"), "before anything is installed")
+        self.assertTrue((self.root / "cache/kernel6/pkg" / self.BUILD / "usb-wifi").exists(),
+                        "the running system's package stays until the new root file system runs (rc.sh)")
+        self.assertTrue((self.root / "cache/kernel6/rootfs.sqfs.kpkg").exists(), "kpkg-sync has nothing left to do")
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_unused_packages_are_not_fetched(self):
+        out = self.run_it()
+        self.assertIn("rc=0", out)
+        self.assertFalse((self.root / "cache/kernel6/pkg").exists())
+
+    def test_packages_count_in_the_room_check(self):
+        # the 2 KB image needs 322 KB with the flash reserve (fits in 330), the two packages
+        # (32 KB of node headers each, their data compress to nearly nothing) do not
+        self.stick()
+        self.switch()
+        out = self.run_it(CACHE_FREE="330")
+        self.assertIn("fetch=1", out)
+        self.assertIn("kernel module packages (usb-storage usb-wifi)", out)
+        self.assertEqual(self.calls(), [])
+        self.assertFalse(self.new_pkg("usb-storage").exists())
+
+    def test_refusal_names_the_packages_nothing_uses(self):
+        self.stick()
+        self.installed("usb-storage")
+        self.installed("usb-wifi")
+        out = self.run_it(CACHE_FREE="330")
+        self.assertIn("Driver packages you can remove when no device needs them: usb-wifi (", out)
+        self.assertIn("kpkg-remove usb-wifi", out)
+
+    def test_deferred_image_counts_the_packages_once(self):
+        # the image fits only without the icon archive: it and the packages are stored after the
+        # package's room check, which counts both (100: the stand-in install_room_kb)
+        self.stick()
+        self.switch()
+        (self.root / "cache/icons.tar.gz").write_bytes(os.urandom(400 * 1024))
+        out = self.run_it(CACHE_FREE="330")
+        self.assertIn("decided with the package's room check", out)
+        self.assertLess(out.index("fetch=0"), out.index("[*] Kernel module package"))
+        need = int(re.search(r"room=(\d+)", out).group(1))
+        kb = [(self.root / "serve" / f"{n}.tar.gz").stat().st_size for n in ("usb-storage", "usb-wifi")]
+        self.assertEqual(need, 100 + (2 + 64) + sum((k + 1023) // 1024 * 5 // 4 + 32 for k in kb) + 256, out)
+        self.assertIn("rc=0", out)
+        self.assertTrue((self.new_pkg("usb-wifi") / "PACKAGE").exists())
+
+    def test_stored_packages_are_not_counted_again(self):
+        self.stick()
+        self.assertIn("room=356", self.run_it(), "df counts what is on flash already")
+
+    def test_required_package_missing_stops_before_anything(self):
+        for use, name, why in ((self.stick, "usb-storage", "USB stick"), (self.switch, "usb-wifi", "Hub uses the usb-wifi package")):
+            with self.subTest(name=name):
+                use()
+                (self.root / f"serve/{name}.tar.gz").rename(self.root / "away")
+                out = self.run_it()
+                (self.root / "away").rename(self.root / f"serve/{name}.tar.gz")
+                self.assertIn("fetch=1", out)
+                self.assertIn(why, out)
+                self.assertFalse(self.staged().exists())
+                self.assertFalse((self.root / "cache/kernel6/rootfs.sqfs.new").exists())
+                self.assertFalse(self.new_pkg("usb-storage").exists(), "what this run stored goes again")
+                self.assertEqual(self.calls(), [])
+
+    def test_a_package_nothing_uses_never_stops_an_update(self):
+        # installed or asked for, and it cannot come: not on the source, no room, no RAM
+        for setup in ("installed", "asked for"):
+            for why in ("source", "room", "ram"):
+                with self.subTest(setup=setup, why=why):
+                    self.tearDown()
+                    self.setUp()
+                    if setup == "installed":
+                        self.installed("usb-wifi")
+                    else:
+                        self.asked_for("usb-wifi")
+                    env = {"room": {"CACHE_FREE": "330"}, "ram": {"TMP_FREE": "500"}}.get(why, {})
+                    if why == "room":   # a package of 200 KB: the image fits, not both
+                        m = self.root / "tmpdir/manifest.json"
+                        d = json.loads(m.read_text())
+                        d["files"]["kernel6/pkg/usb-wifi.tar.gz"]["size"] = 200 * 1024
+                        m.write_text(json.dumps(d, indent=2))
+                    if why == "source":
+                        (self.root / "serve/usb-wifi.tar.gz").unlink()
+                    out = self.run_it(**env)
+                    self.assertIn("rc=0", out)
+                    self.assertIn("usb-wifi package", out)
+                    self.assertNotIn("[-]", out, "no error line: the web UI shows the first one")
+                    self.assertFalse(self.new_pkg("usb-wifi").exists())
+                    self.assertEqual(len(self.calls()), 1)
+
+    def test_a_failed_optional_package_keeps_the_required_one(self):
+        # the data on a stick: without usb-storage the new system would start in the rescue
+        self.stick()
+        self.asked_for("usb-wifi")
+        (self.root / "serve/usb-wifi.tar.gz").unlink()
+        out = self.run_it()
+        self.assertIn("rc=0", out)
+        self.assertIn("comes without the usb-wifi package", out)
+        self.assertFalse(self.new_pkg("usb-wifi").exists())
+        self.assertTrue((self.new_pkg("usb-storage") / "PACKAGE").exists(), out)
+        self.assertEqual(len(self.calls()), 1, "the kernel is written")
+
+    def test_a_package_nothing_uses_comes_along(self):
+        # also one that waited for this update (kpkg-install answered update_required)
+        self.asked_for("usb-wifi")
+        out = self.run_it()
+        self.assertIn("rc=0", out)
+        self.assertIn(f"build={self.NEW_BUILD}", (self.new_pkg("usb-wifi") / "PACKAGE").read_text())
+        self.assertLess(out.index("store=0"), out.index("package usb-wifi stored"), "after the install")
+
+    def test_no_ram_for_a_required_package_stops_before_anything(self):
+        self.switch()
+        out = self.run_it(TMP_FREE="500")
+        self.assertIn("fetch=1", out)
+        self.assertIn("Not enough free RAM", out)
+        self.assertEqual(self.calls(), [])
+
+    def test_required_package_not_stored_changes_nothing(self):
+        self.stick()
+        self.fail_unpack()
+        out = self.run_it()
+        self.assertIn("fetch=1", out)
+        self.assertIn("could not be stored on flash", out)
+        self.assertEqual(self.calls(), [])
+        self.assertFalse(self.staged().exists(), "never a root whose stick the next boot cannot reach")
+
+    def test_failure_keeps_the_running_systems_packages(self):
+        # the release has the running kernel build, and a package cannot be stored: only what this
+        # run stored goes, not the folder that holds the stick's driver
+        self.release(self.BUILD)
+        self.stick()
+        self.switch()
+        used = self.installed("usb-storage")
+        self.fail_unpack()
+        out = self.run_it()
+        self.assertIn("fetch=1", out)
+        self.assertTrue((used / "PACKAGE").exists(), out)
+        self.assertFalse(self.new_pkg("usb-wifi", self.BUILD).exists())
+
+    def test_failure_keeps_a_package_it_replaced(self):
+        # the same kernel build, the package made for another platform: replaced, then the next one
+        # fails. The replaced one stays: the stick needs its drivers, which are the same
+        self.release(self.BUILD)
+        self.stick()
+        self.switch()
+        d = self.installed("usb-storage")
+        (d / "PACKAGE").write_text((d / "PACKAGE").read_text().replace("platform=v4", "platform=other"))
+        (self.root / "serve/usb-wifi.tar.gz").unlink()
+        out = self.run_it()
+        self.assertIn("fetch=1", out)
+        self.assertIn("platform=v4\n", (d / "PACKAGE").read_text())
+
+    def test_packages_of_another_system_are_refused(self):
+        other = "00000000000000aa"
+        for name, kw in (("platform", {"platform": "v4-time64"}),
+                         ("two builds", {"builds": {"usb-wifi": other}, "manifest_build": ""}),
+                         ("not the kernel's build", {"builds": {"usb-storage": other, "usb-wifi": other}}),
+                         ("no build id", {"builds": {"usb-storage": "../../etc", "usb-wifi": "../../etc"}, "manifest_build": ""})):
+            with self.subTest(name=name):
+                self.stick()
+                self.switch()
+                self.release(self.NEW_BUILD, **kw)
+                out = self.run_it()
+                self.assertIn("fetch=1", out)
+                self.assertEqual([p for p in (self.root / "cache/kernel6").rglob("PACKAGE")], [], out)
+                self.assertEqual(self.calls(), [])
+
+    def test_unpacked_package_must_name_the_build(self):
+        # kpkg_unpack itself: the last check before the files are in place
+        func = "".join(function_text(n) for n in ("kpkg_name_ok", "kpkg_field", "kpkg_unpack"))
+        func = func.replace("/cache/", f"{self.root}/cache/")
+        for build, ok in ((self.NEW_BUILD, True), (self.BUILD, False)):
+            res = subprocess.run(["sh", "-c", f"TAR=tar\n{func}\nkpkg_unpack '{self.root}/serve/usb-wifi.tar.gz' usb-wifi {build} x"],
+                                 capture_output=True, text=True, timeout=30)
+            self.assertEqual(res.returncode == 0, ok)
+            self.assertEqual(self.new_pkg("usb-wifi", build).exists(), ok)
+
+    def test_retry_after_a_failed_kernel_write_reuses_the_packages(self):
+        self.stick()
+        self.switch()
+        out = self.run_it(FLASH_RC="1")
+        self.assertIn("rc=2", out)
+        self.assertTrue((self.new_pkg("usb-storage") / "PACKAGE").exists(), "kept for the retry")
+        self.assertFalse(self.staged().exists())
+        (self.root / "downloads").unlink()
+        (self.root / "failed_once").unlink(missing_ok=True)
+        # room for the image only
+        out = self.run_it(CACHE_FREE="330")
+        self.assertIn("rc=0", out)
+        self.assertNotIn("kernel6/pkg/", self.downloads())
+
+    def test_packages_of_an_abandoned_update_go(self):
+        # an update whose kernel write failed, then another release: not while a root is staged
+        self.installed("usb-wifi")
+        old = self.installed("usb-storage", build="00000000000000aa", sha="1" * 64)
+        self.staged().write_bytes(b"pending")
+        self.assertIn("fetch=0", self.run_it())
+        self.assertTrue(old.exists())
+        self.staged().unlink()
+        self.assertIn("fetch=0", self.run_it())
+        self.assertFalse(old.parent.exists())
+        self.assertTrue((self.root / "cache/kernel6/pkg" / self.BUILD / "usb-wifi").exists(), "the running system's")
+
+    def test_same_package_or_build_fetches_nothing_new(self):
+        self.switch()
+        sha = hashlib.sha256((self.root / "serve/usb-wifi.tar.gz").read_bytes()).hexdigest()
+        d = self.installed("usb-wifi", sha=sha)
+        self.assertIn("rc=0", self.run_it())
+        self.assertNotIn("kernel6/pkg/", self.downloads())
+        # another file for the same kernel build: the drivers are the same
+        (d / ".sha256").write_text("2" * 64)
+        self.release(self.BUILD)
+        self.assertIn("rc=0", self.run_it())
+        self.assertNotIn("kernel6/pkg/", self.downloads())
 
 
 # the package's hub_util: ota-verify as in test_update_apply.py; flash-image fails while
@@ -437,16 +770,21 @@ class DoApplyKernel6(unittest.TestCase):
         self.assertFalse(retry.exists(), "a written kernel removes the retry mark")
         self.assertIn("safe_reboot.sh", self.u.restarted())
 
-    def budget(self, free_kb: int, root_kb: int = 1024, icons: str = "I" * 300 * 1024,
-               installed_icons: str | None = None):
+    def budget(self, free_kb: int, root_kb: int = 1024, icons: str | bytes | None = "I" * 300 * 1024,
+               installed_icons: str | bytes | None = None):
         """One flash budget; icons: the package's icon archive (by default a new one, the largest
-        file); installed_icons: what /cache/icons.tar.gz holds before (default: the test's small
-        old one)"""
+        file; None: the package has none, as the official ones); installed_icons: what
+        /cache/icons.tar.gz holds before (default: the test's small old one)"""
         r = self.root
         self.u.write(r / "fakebin/cp", BUDGET_CP.replace("@ROOT@", str(r)), 0o755)
         self.u.write(r / "fakebin/df", BUDGET_DF.replace("@ROOT@", str(r)), 0o755)
-        self.u.new_files["icons.tar.gz"] = icons
-        if installed_icons is not None:
+        if icons is None:
+            self.u.new_files.pop("icons.tar.gz", None)
+        else:
+            self.u.new_files["icons.tar.gz"] = icons
+        if isinstance(installed_icons, bytes):
+            (r / "cache/icons.tar.gz").write_bytes(installed_icons)
+        elif installed_icons is not None:
             self.u.write(r / "cache/icons.tar.gz", installed_icons)
         self.u.serve_bundle()
         self.u.write(r / "serve/kernel6/harmony-hub-rootfs.sqfs", "R" * root_kb * 1024)
@@ -456,7 +794,7 @@ class DoApplyKernel6(unittest.TestCase):
     def test_package_that_does_not_fit_beside_the_staged_root_changes_nothing(self):
         """Room for the root image but not for the package beside it: stop before the install
         (before, the install stopped half way on every try)"""
-        self.budget(1150)
+        self.budget(1150 + 256)   # 256: the flash reserve (flash_reserve_kb)
         before = self.u.installed()
         a = self.apply()
         self.assertNotEqual(a.returncode, 0)
@@ -470,7 +808,7 @@ class DoApplyKernel6(unittest.TestCase):
         """The retry is the only way out while the kernel partition is incomplete: its files are
         installed already (same MD5), so the room check must not ask for them again. 1700 KB:
         run 1 passes the check and fails the kernel write; before, the retry was refused here"""
-        self.budget(1700)
+        self.budget(1700 + 256)
         (self.root / "flash_fail").write_text("")
         a = self.apply()
         (self.root / "flash_fail").unlink()
@@ -490,6 +828,75 @@ class DoApplyKernel6(unittest.TestCase):
         self.budget(1700, icons=icons, installed_icons=icons)
         a = self.apply()
         self.assertEqual(a.returncode, 0, a.stdout + a.stderr)
+        self.assertEqual(self.u.version(), tua.NEW_VER)
+
+    def icon_budget(self, free_kb: int, same_in_package: bool = False):
+        """A 900 KB icon archive that does not compress (flash_bytes counts it in full), installed;
+        a 1 MB root image that fits only if it goes. same_in_package: the package carries the
+        same archive (otherwise none, as the official packages)"""
+        import os
+        self.old_icons = os.urandom(900 * 1024)
+        self.budget(free_kb, icons=self.old_icons if same_in_package else None, installed_icons=self.old_icons)
+        return self.root / "cache/icons.tar.gz"
+
+    def test_icon_archive_stays_when_the_update_does_not_fit_anyway(self):
+        """Review of 73c2f2d1, point 2: the root image fits only without the archive, the package
+        beside it does not fit even then. Before, kernel6_fetch removed the archive and the room
+        check of the package then refused: the archive was gone for an update that was refused.
+        Now nothing is removed and nothing is staged"""
+        icons = self.icon_budget(500)
+        before = self.u.installed()
+        a = self.apply()
+        self.assertNotEqual(a.returncode, 0, a.stdout)
+        self.assertIn("Nothing was changed", a.stdout)
+        self.assertNotIn("icon archive", a.stdout.replace("fits only if the icon archive goes", ""))
+        self.assertEqual(icons.read_bytes(), self.old_icons, "the archive stays")
+        self.assertEqual(self.u.installed(), before)
+        self.assertEqual(self.u.version(), tua.OLD_VER)
+        self.assertFalse((self.root / "cache/kernel6/rootfs.sqfs.new").exists())
+
+    def test_icon_archive_goes_when_root_and_package_then_fit(self):
+        """The root image and the package fit only without the archive: one decision, with both
+        counted (install_room_check), then the image is copied (kernel6_store) and installed"""
+        icons = self.icon_budget(1000)
+        a = self.apply()
+        self.assertEqual(a.returncode, 0, a.stdout + a.stderr)
+        self.assertIn("fits only if the icon archive goes", a.stdout)
+        self.assertIn("the icon archive (", a.stdout)
+        self.assertIn("build/deploy_hub.py", a.stdout)
+        self.assertFalse(icons.exists())
+        self.assertEqual(self.u.version(), tua.NEW_VER)
+        self.assertTrue((self.root / "cache/kernel6/rootfs.sqfs").exists())
+        self.assertIn("Linux 6.18 kernel written", a.stdout)
+
+    def test_icon_archive_stays_when_the_package_brings_it_again(self):
+        """A package that carries the same icon archive: with it installed the archive needs
+        nothing (same MD5), without it all of it. So the estimate made as if it were gone
+        (ICONS_GONE) decides: here the update would then not fit, and nothing is removed (an
+        estimate with the archive in place removed it, then refused)"""
+        icons = self.icon_budget(1000, same_in_package=True)
+        a = self.apply()
+        self.assertNotEqual(a.returncode, 0, a.stdout)
+        self.assertIn("Nothing was changed", a.stdout)
+        self.assertEqual(icons.read_bytes(), self.old_icons, "the archive stays")
+        self.assertEqual(self.u.version(), tua.OLD_VER)
+        self.assertFalse((self.root / "cache/kernel6/rootfs.sqfs.new").exists())
+
+    def test_unused_web_ui_bundle_is_removed_before_the_room_is_measured(self):
+        """An old bundle no page loads (the Hub had four of 435 KB): do_apply removes it
+        (prune_www) before kernel6_fetch measures, so the update fits only with it gone"""
+        import gzip
+        import os
+        r = self.root
+        www = r / "cache/www"
+        (www / "index.html.gz").write_bytes(gzip.compress(b'<script src="./assets/index-NOW12345.js">'))
+        (www / "assets/index-NOW12345.js.gz").write_bytes(gzip.compress(b"app"))
+        (www / "assets/index-OLD12345.js.gz").write_bytes(os.urandom(700 * 1024))
+        self.budget(1800 - 700 + 150)
+        a = self.apply()
+        self.assertEqual(a.returncode, 0, a.stdout + a.stderr)
+        self.assertIn("Removed web UI files no page loads", a.stdout)
+        self.assertFalse((www / "assets/index-OLD12345.js.gz").exists())
         self.assertEqual(self.u.version(), tua.NEW_VER)
 
     def test_package_and_root_that_fit_are_installed(self):
@@ -650,6 +1057,75 @@ class DoApplyKernel6(unittest.TestCase):
         self.assertIn("not newer", c.stdout)
         self.assertEqual(self.u.version(), newer)
 
+    def test_archive_removed_before_room_check_on_crossing(self):
+        """On a v4 -> v4-time64 crossing, hub_ota.tar.gz is removed before install_room_check"""
+        self.u.write(self.u.data / "bin/hub_util", K6_HUB_UTIL.replace("@ROOT@", str(self.root)), 0o755)
+        self.u.write(
+            self.root / "serve/manifest.json",
+            f'{{"version": "{tua.NEW_VER}", "platform": "v4-time64", '
+            '"files": {"kernel6/harmony-hub-flash.uImage": {}, "kernel6/harmony-hub-rootfs.sqfs": {}}}\n',
+        )
+        seen = self.root / "tmp/tarball_during_df"
+        self.u.write(
+            self.root / "fakebin/df",
+            f"#!/bin/sh\n"
+            f"if [ -e '{self.root}/tmp/ota_update/hub_ota.tar.gz' ]; then echo present; else echo gone; fi >> '{seen}'\n"
+            f"exec /bin/df \"$@\"\n",
+            0o755,
+        )
+        a = self.apply()
+        self.assertEqual(a.returncode, 0, a.stdout + a.stderr)
+        lines = seen.read_text().splitlines()
+        self.assertTrue(lines, "df was not called")
+        self.assertTrue(all(l == "gone" for l in lines), lines)
+
+
+class PruneWww(unittest.TestCase):
+    """prune_www() alone: the web UI files no page loads go before the room is measured (bundles
+    of earlier installs: a Hub had four 435 KB ones beside the one in use); what index.html names,
+    and what that bundle names (its lazy chunks), stay. Nothing goes without a readable page."""
+
+    def setUp(self):
+        import gzip
+        self.gzip = gzip
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = r = pathlib.Path(self.tmp.name)
+        self.assets = r / "cache/www/assets"
+        self.assets.mkdir(parents=True)
+        body = re.sub(r"(?<![\w/.-])/(cache|tmp)/", lambda m: f"{r}{m.group(0)}", function_text("prune_www"))
+        (r / "tmp").mkdir()
+        (r / "f.sh").write_text(body + "\nprune_www\n")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def gz(self, rel: str, text: str):
+        (self.root / "cache/www" / rel).write_bytes(self.gzip.compress(text.encode()))
+
+    def run_it(self) -> str:
+        return subprocess.run(["sh", str(self.root / "f.sh")], capture_output=True, text=True, timeout=30).stdout
+
+    def test_unused_bundles_go_used_ones_stay(self):
+        self.gz("index.html.gz", '<script src="./assets/index-CURRENT1.js"></script>'
+                                 '<link href="./assets/index-CSSNOW12.css">')
+        self.gz("assets/index-CURRENT1.js.gz", 'import("./web-LAZYNOW1.js"); fetch("remote_render.wasm")')
+        for keep in ("index-CSSNOW12.css.gz", "web-LAZYNOW1.js.gz", "remote_render.wasm.gz", "favicon-X.png"):
+            (self.assets / keep).write_bytes(b"k" * 100)
+        for old in ("index-OLDONE11.js.gz", "index-OLDTWO22.js.gz", "web-OLDLAZY1.js.gz", "index-OLDCSS11.css.gz"):
+            (self.assets / old).write_bytes(b"o" * 2048)
+        out = self.run_it()
+        self.assertEqual(sorted(p.name for p in self.assets.iterdir()),
+                         ["favicon-X.png", "index-CSSNOW12.css.gz", "index-CURRENT1.js.gz", "remote_render.wasm.gz",
+                          "web-LAZYNOW1.js.gz"])
+        self.assertIn("Removed web UI files no page loads (8 KB)", out)
+        self.assertFalse(list((self.root / "tmp").iterdir()), "its temporary file is removed")
+
+    def test_no_page_removes_nothing(self):
+        for name in ("index-OLDONE11.js.gz", "web-OLDLAZY1.js.gz"):
+            (self.assets / name).write_bytes(b"o" * 2048)
+        self.assertEqual(self.run_it(), "")
+        self.assertEqual(len(list(self.assets.iterdir())), 2)
+
 
 class InstallRoomKb(unittest.TestCase):
     """install_room_kb() alone on a crafted package, with the KB it must answer worked out by hand
@@ -673,7 +1149,8 @@ class InstallRoomKb(unittest.TestCase):
         text = SCRIPT.read_text()
         bins = re.search(r"^BUNDLE_BINS=.*$", text, re.M).group(0)
         funcs = "".join(function_text(n) for n in ("file_md5", "pkg_dropbear", "has_ed25519_user_key",
-                                                  "icons_dest", "www_room_bytes", "link_kept", "install_room_kb"))
+                                                  "icons_dest", "www_room_bytes", "link_kept", "flash_bytes",
+                                                  "install_room_kb"))
         body = re.sub(r"(?<![\w/.-])/(data|cache|etc)/", lambda m: f"{r}{m.group(0)}", bins + "\n" + funcs)
         (r / "f.sh").write_text(body + '\ninstall_room_kb "$1"\n')
         self.pkg = r / "pkg"
@@ -682,9 +1159,11 @@ class InstallRoomKb(unittest.TestCase):
         self.tmp.cleanup()
 
     def put(self, rel: str, kb: int, fill: str):
+        """kb KB of bytes that do not compress (flash_bytes counts them whole), the same for the
+        same fill"""
         p = self.root / rel
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(fill * (kb * 1024))
+        p.write_bytes(random.Random(fill).randbytes(kb * 1024))
 
     def scenario(self, icons_changed: bool, www_new_kb: int) -> int:
         P = "pkg/"
@@ -719,6 +1198,16 @@ class InstallRoomKb(unittest.TestCase):
         (self.root / "etc").mkdir(exist_ok=True)
         (self.root / "etc/passwd").write_text(f"root:x:0:0:root:{home}:/bin/sh\n")
         self.assertEqual(self.run_fn(), 114)
+
+    def test_f_compressible_file_counts_its_size_on_flash(self):
+        """JFFS2 compresses: a program that gzip shrinks counts gzip size and a quarter plus 128
+        bytes (flash_bytes), not its raw size. 400 KB of one byte: under 1 KB, so 0 + 64."""
+        p = self.root / "pkg/bin/hub_daemon"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"D" * 400 * 1024)
+        self.assertEqual(self.run_fn(), 64)
+        self.put("pkg/bin/hub_rf", 300, "R")
+        self.assertEqual(self.run_fn(), 364, "a file that does not compress counts whole")
 
     def test_a_icons_unchanged(self):
         self.assertEqual(self.scenario(False, 310), 596)

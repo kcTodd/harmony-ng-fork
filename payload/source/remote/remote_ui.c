@@ -1,4 +1,5 @@
 #include "remote_ui.h"
+#include "remote_config.h"
 #include "remote_fb.h"
 #include "remote_power.h"
 #include "remote_rf.h"
@@ -26,7 +27,7 @@ void show_notice(const char *msg, int duration_ms) {
     g_screen_dirty = true;
 }
 
-/* Right side of the status bar, laid out from the right edge: time, battery, USB, RF link,
+/* Right side of the status bar, laid out from the right edge: time, battery (icon or percentage), USB, RF link,
    sleep timer, NAV indicator, update badge. The gear sits alone at the left. */
 #define HDR_Y 9
 
@@ -43,12 +44,13 @@ static const char *link_badge(const link_quality_t *q) {
 }
 
 void header_layout(header_layout_t *l) {
-    int x = FB_WIDTH - 4 - fb_text_width_aa("00:00", &g_font_main); /* time */
-    x -= 4 + BATT_W + 4;                                             /* battery */
+    const font_aa_t *hdr_font = g_theme.font_main_base ? g_theme.font_main_base : &g_font_main;
+    int x = FB_WIDTH - 4 - fb_text_width_aa("00:00", hdr_font); /* time */
+    x -= 4 + BATT_W + 4;                                          /* battery */
     if (strcmp(g_battery_info.powersource, "usb") == 0) x -= 2 + 18; /* USB */
     link_quality(get_monotonic_ms(), &l->link);
     const char *badge = link_badge(&l->link);
-    l->link_w = badge ? 6 + 8 * (int)strlen(badge) : LINK_BARS_W;
+    l->link_w = badge ? 6 + (remote_lang_is_rtl() ? fb_text_width_aa(badge, &g_font_main) : 8 * (int)strlen(badge)) : LINK_BARS_W;
     l->link_x = x - l->link_w;
     x -= 4 + l->link_w;
     l->sleep_x = -1;
@@ -58,11 +60,7 @@ void header_layout(header_layout_t *l) {
         x -= 4;
     }
     l->nav_x = -1;
-    l->nav_w = 22;
-    if (!g_touch_enabled) {
-        x -= 6 + l->nav_w;
-        l->nav_x = x;
-    }
+    l->nav_w = 0;
     bool ota_avail = g_update_ota_available && harmony_version_compare(g_hub_ota_version, HARMONY_REMOTE_VERSION) > 0;
     l->update_x = -1;
     l->update_w = 18;
@@ -91,6 +89,27 @@ static void draw_stopwatch(int x, int base, uint16_t col) {
     fb_fill_rect(cx, top + 5, 3, 1, col);       /* and to the right */
 }
 
+/* Four-pixel digits plus a one-pixel gap: even 100% fits the 21px icon slot.
+ * Keep this independent of theme/list font scaling so link warnings retain their width. */
+static void draw_battery_percent(int x, int y, int percent, uint16_t color) {
+    static const uint8_t glyphs[11][7] = {
+        {6,9,9,9,9,9,6}, {2,6,2,2,2,2,7}, {6,9,1,2,4,8,15},
+        {14,1,1,6,1,1,14}, {2,6,10,10,15,2,2}, {15,8,8,14,1,1,14},
+        {6,8,8,14,9,9,6}, {15,1,2,2,4,4,4}, {6,9,9,6,9,9,6},
+        {6,9,9,7,1,1,6}, {9,10,2,4,8,5,9}
+    };
+    char text[8];
+    snprintf(text, sizeof(text), "%d%%", percent);
+    int width = (int)strlen(text) * 5 - 1;
+    x += (BATT_W - width) / 2;
+    for (const char *c = text; *c; c++, x += 5) {
+        int glyph = *c == '%' ? 10 : *c - '0';
+        for (int row = 0; row < 7; row++)
+            for (int col = 0; col < 4; col++)
+                if (glyphs[glyph][row] & (1 << (3-col))) fb_fill_rect(x+col, y+row, 1, 1, color);
+    }
+}
+
 void render_header(void) {
     if (!blit_png_file(0, 0, FB_WIDTH, 34, "/opt/luadraws/appscommon/asset/footer/toolbarBG.png")) {
         fb_fill_rect(0, 0, FB_WIDTH, 34, g_theme.pal.status_bg);
@@ -102,6 +121,7 @@ void render_header(void) {
         fb_draw_cog(17, 17, gear_col);
     }
 
+    read_remote_battery();
     header_layout_t l;
     header_layout(&l);
 
@@ -136,7 +156,8 @@ void render_header(void) {
     if (badge) {
         fb_fill_rect(x, HDR_Y, l.link_w, 16, RGB_RED);
         fb_draw_rect(x, HDR_Y, l.link_w, 16, RGB_WHITE);
-        fb_draw_text(x + 3, HDR_Y + 4, badge, RGB_WHITE, RGB_RED, 1);
+        if (remote_lang_is_rtl()) fb_draw_text_aa(x + 3, HDR_Y, badge, RGB_WHITE, &g_font_main);
+        else fb_draw_text(x + 3, HDR_Y + 4, badge, RGB_WHITE, RGB_RED, 1);
     } else {
         /* Signal bars, like Wi-Fi: one bar is amber */
         uint16_t on = l.link.bars == 1 ? RGB_YELLOW : RGB_TEAL;
@@ -147,7 +168,6 @@ void render_header(void) {
     }
     x += l.link_w;
 
-    read_remote_battery();
     if (strcmp(g_battery_info.powersource, "usb") == 0) {
         blit_png_file(x + 2, HDR_Y, 18, 14, "/opt/luadraws/appscommon/asset/header/usb.png");
         x += 2 + 18;
@@ -157,37 +177,94 @@ void render_header(void) {
     int bx = x + 4, by = HDR_BASE + 1 - HDR_GLYPH_H, bw = BATT_W - 2;
     int pct = g_battery_info.percent > 100 ? 100 : g_battery_info.percent;
     uint16_t fill = g_battery_info.charging ? RGB_TEAL : pct <= 20 ? RGB_RED : RGB_WHITE;
-    fb_draw_rect(bx, by, bw, HDR_GLYPH_H, RGB_WHITE);
-    fb_fill_rect(bx + bw, by + 3, 2, HDR_GLYPH_H - 6, RGB_WHITE);
-    int fw = (bw - 4) * pct / 100;
-    if (fw < 1) fw = 1;
-    fb_fill_rect(bx + 2, by + 2, fw, HDR_GLYPH_H - 4, fill);
+    if (g_battery_display == BATTERY_DISPLAY_PERCENT) {
+        draw_battery_percent(bx, HDR_BASE - 6, pct, fill);
+    } else {
+        fb_draw_rect(bx, by, bw, HDR_GLYPH_H, RGB_WHITE);
+        fb_fill_rect(bx + bw, by + 3, 2, HDR_GLYPH_H - 6, RGB_WHITE);
+        int fw = (bw - 4) * pct / 100;
+        if (fw < 1) fw = 1;
+        fb_fill_rect(bx + 2, by + 2, fw, HDR_GLYPH_H - 4, fill);
+    }
 
     time_t now = ui_wall_time();
     struct tm *tm_info = localtime(&now);
     char time_str[16] = "12:00";
     if (tm_info) strftime(time_str, sizeof(time_str), "%H:%M", tm_info);
-    fb_draw_text_aa(FB_WIDTH - 4 - fb_text_width_aa(time_str, &g_font_main), HDR_Y, time_str, RGB_WHITE, &g_font_main);
+    const font_aa_t *hdr_font = g_theme.font_main_base ? g_theme.font_main_base : &g_font_main;
+    fb_draw_text_aa(FB_WIDTH - 4 - fb_text_width_aa(time_str, hdr_font), HDR_Y, time_str, RGB_WHITE, hdr_font);
 
     render_activity_page_dots(&l);
     fb_fill_rect(0, 34, FB_WIDTH, 1, RGB_DIVIDER);
 }
 
+int ui_screen_btn_row_h(void) {
+    int h = g_font_main.height + 25;
+    return h < 40 ? 40 : h;
+}
+
+int ui_list_row_h(void) {
+    int h = g_font_main.height + 19;
+    return h < LIST_ROW_H ? LIST_ROW_H : h;
+}
+
+int ui_list_row_pitch(void) {
+    return ui_list_row_h() + LIST_ROW_GAP;
+}
+
+int ui_list_page_size(void) {
+    int p = ui_list_row_pitch();
+    int r = (273 + LIST_ROW_GAP / 2) / p;
+    return r < 3 ? 3 : r;
+}
+
+int ui_top_nav_pages(ui_view_t *out, int max, int *cur_idx) {
+    ui_view_t list[8];
+    int n = 0;
+    if (!is_remote_paired()) {
+        list[n++] = VIEW_NOT_PAIRED;
+        list[n++] = VIEW_SETTINGS;
+    } else {
+        bool has_acts = has_configured_activities();
+        bool running = remote_activity_running();
+        if (has_acts) list[n++] = VIEW_ACTIVITIES;
+        if (running) {
+            list[n++] = VIEW_DEVICES;
+            if (activity_numpad_enabled()) list[n++] = VIEW_NUMPAD;
+            if (activity_favorites_enabled()) list[n++] = VIEW_FAVORITES;
+        }
+        list[n++] = VIEW_DEVICE_BROWSER;
+        list[n++] = VIEW_SETTINGS;
+    }
+    if (out) {
+        for (int i = 0; i < n && i < max; i++) out[i] = list[i];
+    }
+    if (cur_idx) {
+        ui_view_t target = g_current_view;
+        if (target == VIEW_PAIRING) target = VIEW_SETTINGS;
+        else if (target == VIEW_GESTURES) target = VIEW_DEVICES;
+        *cur_idx = 0;
+        for (int i = 0; i < n; i++) {
+            if (list[i] == target) { *cur_idx = i; break; }
+        }
+    }
+    return n;
+}
+
 int activity_pages(int *current) {
-    bool running = g_active_activity_id[0] && strcmp(g_active_activity_id, "-1") != 0;
-    if (!running || (g_current_view != VIEW_DEVICES && g_current_view != VIEW_NUMPAD)) return 0;
-    /* Help and the Sleep Timer cover the page under them, where a swipe moves nothing */
+    /* Help and the Sleep Timer cover the page under them, where top-bar switching does not run */
     if (ui_help_active() || ui_sleep_active()) return 0;
-    if (current) *current = g_current_view == VIEW_NUMPAD ? 1 : 0;
-    return 2;
+    return ui_top_nav_pages(NULL, 0, current);
 }
 
 int page_dots_x(const header_layout_t *l, int pages) {
     /* centred in the room between the gear and the leftmost element at the right */
     int right = l->link_x;
+    if (l->sleep_x >= 0 && l->sleep_x < right) right = l->sleep_x;
     if (l->nav_x >= 0 && l->nav_x < right) right = l->nav_x;
     if (l->update_x >= 0 && l->update_x < right) right = l->update_x;
-    int w = (pages - 1) * PAGE_DOT_PITCH + PAGE_DOT_SIZE;
+    int pitch = (pages > 4) ? 9 : PAGE_DOT_PITCH;
+    int w = (pages - 1) * pitch + PAGE_DOT_SIZE;
     if (right - HDR_GEAR_W < w + 8) return -1;
     int x = FB_WIDTH / 2 - w / 2;
     if (x < HDR_GEAR_W + 4) x = HDR_GEAR_W + 4;
@@ -195,17 +272,16 @@ int page_dots_x(const header_layout_t *l, int pages) {
     return x;
 }
 
-/* The pages of the running activity a swipe moves between, as dots in the middle of the status
- * bar: the stock remote shows its activity pages there, so the swipe to the number pad can be
- * found. The dots of the carousel home (remote_ui_activities.c): the page shown filled. */
+/* Primary page dots in the middle of the status bar */
 void render_activity_page_dots(const header_layout_t *l) {
     int cur = 0;
     int pages = activity_pages(&cur);
     if (pages < 2) return;
     int x = page_dots_x(l, pages);
     if (x < 0) return;
+    int pitch = (pages > 4) ? 9 : PAGE_DOT_PITCH;
     int y = HDR_Y + 8 - PAGE_DOT_SIZE / 2;
-    for (int i = 0; i < pages; i++, x += PAGE_DOT_PITCH) {
+    for (int i = 0; i < pages; i++, x += pitch) {
         if (i == cur) fb_fill_rect(x, y, PAGE_DOT_SIZE, PAGE_DOT_SIZE, RGB_TEAL);
         else fb_draw_rect(x, y, PAGE_DOT_SIZE, PAGE_DOT_SIZE, RGB_TEXT_MUTED);
     }
@@ -225,7 +301,7 @@ void render_key_hint(void) {
     fb_fill_rect(0, UI_CONTENT_Y - 4, FB_WIDTH, FB_HEIGHT - UI_CONTENT_Y + 4, RGB_CARD);
     fb_draw_text_aa(x, y + 12, tr(STR_KEY_HINT_TITLE), RGB_WHITE, &g_font_title);
     fb_draw_text_aa(x, y + 44, tr(STR_KEY_HINT_ACTIVITIES), RGB_TEXT_MUTED, &g_font_main);
-    fb_draw_text_aa(x, y + 66, tr(STR_KEY_HINT_DEVICES), RGB_TEXT_MUTED, &g_font_main);
+    fb_draw_text_aa(x, y + 66, tr(g_home_key_activities ? STR_KEY_HINT_HOME_ACTIVITIES : STR_KEY_HINT_DEVICES), RGB_TEXT_MUTED, &g_font_main);
     fb_draw_text_aa(x, y + 88, tr(STR_KEY_HINT_OFF), RGB_TEXT_MUTED, &g_font_main);
     fb_draw_text_aa(x, y + 110, tr(STR_KEY_HINT_MENU), RGB_TEXT_MUTED, &g_font_main);
     fb_draw_text_aa(x, y + 138, tr(STR_KEY_HINT_DISMISS), RGB_CYAN, &g_font_main);
@@ -363,6 +439,7 @@ void render_frame(void) {
             case VIEW_NOT_PAIRED: render_not_paired_screen(); break;
             case VIEW_DEVICE_BROWSER: render_device_browser_view(); break;
             case VIEW_NUMPAD:     render_numpad_screen();     break;
+            case VIEW_FAVORITES:  render_favorites_screen();  break;
             case VIEW_GESTURES:   render_gestures_screen();   break;
             default: break;
         }
@@ -375,21 +452,28 @@ void render_frame(void) {
     }
 
     if (g_notice_until_ms > get_monotonic_ms() && g_notice_msg[0]) {
-        int nw = fb_text_width_aa(g_notice_msg, &g_font_main);
-        int box_w = nw + 16;
+        bool is_confirm = (g_confirm_pending_rf_code != 0 || g_confirm_pending_btn_idx >= 0 || g_confirm_pending_idx >= 0);
+        char fitted_notice[256];
+        const char *notice = fb_fit_text_aa(fitted_notice,sizeof(fitted_notice),g_notice_msg,&g_font_main,FB_WIDTH-8);
+        int nw = fb_text_width_aa(notice, &g_font_main);
+        int box_w = nw + 18;
         if (box_w > FB_WIDTH - 8) box_w = FB_WIDTH - 8;
-        int box_h = 28;
+        int fh = g_font_main.height > 0 ? g_font_main.height : 14;
+        int box_h = fh + 14;
+        if (box_h < 28) box_h = 28;
         int box_x = (FB_WIDTH - box_w) / 2;
-        int box_y = FB_HEIGHT - 68;
-        fb_fill_rect(box_x, box_y, box_w, box_h, RGB_CARD);
-        fb_draw_rect(box_x, box_y, box_w, box_h, RGB_TEAL);
-        fb_draw_text_aa(box_x + (box_w - nw) / 2, box_y + 7, g_notice_msg, RGB_WHITE, &g_font_main);
+        int box_y = FB_HEIGHT - box_h - 40;
+        uint16_t bg = is_confirm ? g_theme.pal.warning_bg : RGB_CARD;
+        uint16_t border = is_confirm ? RGB_YELLOW : RGB_TEAL;
+        fb_fill_rect(box_x, box_y, box_w, box_h, bg);
+        fb_draw_rect(box_x, box_y, box_w, box_h, border);
+        fb_draw_text_aa(box_x + (box_w - nw) / 2, box_y + (box_h - fh) / 2, notice, RGB_WHITE, &g_font_main);
     }
 }
 
 /* What the frame shows, for the frame timing log */
 static const char *screen_name(void) {
-    static const char *views[VIEW_COUNT] = { "activities", "activity", "settings", "pairing", "not-paired", "devices", "numpad", "gestures" };
+    static const char *views[VIEW_COUNT] = { "activities", "activity", "settings", "pairing", "not-paired", "devices", "numpad", "favorites", "gestures" };
     static char name[32];
     if (g_is_ota_updating) return "ota";
     if (g_is_syncing_config) return "sync";
@@ -407,6 +491,7 @@ static const char *screen_name(void) {
 
 void render_screen(void) {
     if (!g_fb_mem || !g_screen_on) return;
+    theme_schedule_tick(time(NULL));
     pthread_mutex_lock(&g_render_mutex);
 
     /* Cleared before drawing: the RF and power threads set the flag when they change what the

@@ -106,6 +106,14 @@ exec /bin/cp "$@"
 
 NOOP = "#!/bin/sh\nexit 0\n"
 
+# The fake flash (the byte budgets of FAKE_CP and FAKE_DF) stores raw bytes: update.sh's
+# flash_bytes, which counts a compressed size for JFFS2, gets its fallback (gzip failed: the raw
+# size). Any other gzip call (tar -z) runs the real one.
+NO_GZIP_C = """#!/bin/sh
+[ "$1" = -c ] && [ $# -eq 2 ] && exit 1
+exec /bin/gzip "$@"
+"""
+
 # df for the two stock partitions: <root>/data and <root>/cache, each with the byte budget of the
 # fake cp ($UPD_DATA_BUDGET, $UPD_CACHE_BUDGET); no budget: no answer (as the stock BusyBox,
 # which has no df). $UPD_DF_DEV names both devices; as BusyBox (coreutils/df.c), a name longer
@@ -151,7 +159,8 @@ class UpdateApply(unittest.TestCase):
         self.script.write_text(text)
 
         fb = self.root / "fakebin"
-        for name, body in (("cp", FAKE_CP), ("sleep", NOOP), ("killall", NOOP), ("reboot", NOOP), ("mount", NOOP), ("sync", NOOP)):
+        for name, body in (("cp", FAKE_CP), ("sleep", NOOP), ("killall", NOOP), ("reboot", NOOP), ("mount", NOOP), ("sync", NOOP),
+                           ("gzip", NO_GZIP_C)):
             (fb / name).write_text(body)
             (fb / name).chmod(0o755)
 
@@ -224,7 +233,7 @@ class UpdateApply(unittest.TestCase):
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w:gz") as tar:
             for name, body in self.new_files.items():
-                data = body.encode()
+                data = body if isinstance(body, bytes) else body.encode()   # bytes: as is (random data)
                 info = tarfile.TarInfo(server_name if name == "bin/dropbearmulti" else name)
                 info.size = len(data)
                 info.mode = 0o755
@@ -280,7 +289,7 @@ class UpdateApply(unittest.TestCase):
         self.serve_bundle()
         # what a reboot cleared: old extracted icons and a kept remote image of the old version
         stale = ["tmp/www/assets/icons/tv.png", "tmp/remote_ui.ota.gz", "tmp/remote_manifest.json",
-                 "tmp/remote_manifest.json.sig"]
+                 "tmp/remote_manifest.json.sig", "tmp/remote_ui-shared.ota.gz", "tmp/remote_ui-shared.ota.channel"]
         for rel in stale + ["tmp/www/index.html"]:
             self.write(self.root / rel, "old\n")
         # the state file each time the flag is removed: running -> restarting, nothing between
@@ -448,6 +457,9 @@ class UpdateApply(unittest.TestCase):
                    "www/assets/index-old.js.gz": 413696, "www/assets/remote_render.wasm.gz": 98304,
                    "www/index.html.gz": 57344, "www/assets/rest.gz": 36864}
     CACHE_FREE = 828 * 1024
+    # what update.sh keeps free on flash beyond its estimate (flash_reserve_kb: four 64 KB erase
+    # blocks of the fake /proc/mtd, or its default)
+    RESERVE = 256 * 1024
 
     def stock_layout(self) -> None:
         """/data and /cache as two partitions (the stock flash has a "cache" partition in
@@ -457,10 +469,13 @@ class UpdateApply(unittest.TestCase):
                                             'mtd5: 00500000 00010000 "cache"\n')
         self.script.write_text(self.script.read_text().replace("/proc/mtd", f"{self.root}/proc/mtd"))
 
-    def full_cache(self) -> int:
+    def full_cache(self, icons: bool = True) -> int:
         """The measured /cache: returns the byte budget that leaves CACHE_FREE free. BusyBox is
-        the harness's own stand-in, padded to the real size (update.sh runs it)."""
+        the harness's own stand-in, padded to the real size (update.sh runs it). icons=False: no
+        icon archive (nothing update.sh may remove for room)."""
         for rel, size in self.CACHE_SIZES.items():
+            if rel == "icons.tar.gz" and not icons:
+                continue
             path = self.root / "cache" / rel
             if rel == "bin/busybox":
                 self.write(path, FAKE_BUSYBOX + "#" * (size - len(FAKE_BUSYBOX) - 1) + "\n", 0o755)
@@ -480,8 +495,9 @@ class UpdateApply(unittest.TestCase):
         """v3.1.0 to v3.1.1: a bin/busybox that differs (only in its banner date) needs a whole
         busybox.new beside the old one, which the full /cache does not have. Before, the
         binaries on /data were installed and the update stopped at busybox.new; now the room
-        check refuses it first, names /cache, and nothing changes"""
-        budget = self.full_cache()
+        check refuses it first, names /cache, and nothing changes. No icon archive here: with one,
+        the update removes it (test_full_cache_gives_up_the_icon_archive)"""
+        budget = self.full_cache(icons=False)
         self.stock_layout()
         self.new_files["bin/busybox"] = FAKE_BUSYBOX + "#" * (self.CACHE_SIZES["bin/busybox"] - len(FAKE_BUSYBOX) - 2) + "x\n"
         self.serve_bundle()
@@ -504,7 +520,7 @@ class UpdateApply(unittest.TestCase):
         unless -P is given. Before, line 2 held no numbers, the check said "not checked" and the
         install stopped at busybox.new; with df -P the full /cache is refused before anything is
         written"""
-        budget = self.full_cache()
+        budget = self.full_cache(icons=False)
         self.stock_layout()
         self.df_dev = "/dev/mapper/harmony-cache-volume"
         self.new_files["bin/busybox"] = FAKE_BUSYBOX + "#" * (self.CACHE_SIZES["bin/busybox"] - len(FAKE_BUSYBOX) - 2) + "x\n"
@@ -517,6 +533,22 @@ class UpdateApply(unittest.TestCase):
         self.assertIn("KB on /cache and 828 KB are free", r.stdout)
         self.assertEqual(self.installed(), before)
         self.assertEqual(self.version(), OLD_VER)
+
+    def test_full_cache_gives_up_the_icon_archive(self):
+        """The same full /cache with the icon archive: the archive is the last thing that goes
+        for room. It is removed only because that makes the update fit, the update installs, and
+        the output says how to get it back (build/deploy_hub.py: no update source publishes it)"""
+        budget = self.full_cache()
+        self.stock_layout()
+        self.new_files["bin/busybox"] = FAKE_BUSYBOX + "#" * (self.CACHE_SIZES["bin/busybox"] - len(FAKE_BUSYBOX) - 2) + "x\n"
+        self.serve_bundle()
+        r = self.run_apply(cache_budget=budget, data_budget=self.data_used() + 4 * 1024 * 1024)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("the icon archive", r.stdout)
+        self.assertIn("build/deploy_hub.py", r.stdout)
+        self.assertFalse((self.root / "cache/icons.tar.gz").exists())
+        self.assertEqual(self.version(), NEW_VER)
+        self.assertNotIn("Could not write", r.stdout)
 
     def test_refusal_names_what_a_user_can_remove(self):
         """The refusal lists the largest entries a user may remove (stock leftovers in /data,
@@ -571,6 +603,21 @@ class UpdateApply(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.version(), NEW_VER)
         self.assertEqual(self.leftovers(), [])
+
+    def test_old_bundles_and_styles_are_replaced(self):
+        """Step E removes the installed hashed bundles (index-*.js, web-*.js) and style sheets
+        (index-*.css: before, old ones stayed) before it copies the package's web UI"""
+        old = ("index-old.js.gz", "web-old.js.gz", "index-old.css.gz")
+        for name in old:
+            self.write(self.root / "cache/www/assets" / name, "old\n")
+        self.new_files["www/assets/index-new.css.gz"] = "new css\n"
+        self.serve_bundle()
+        r = self.run_apply()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for name in old:
+            self.assertFalse((self.root / "cache/www/assets" / name).exists(), name)
+        for name in ("index-new.js.gz", "index-new.css.gz"):
+            self.assertTrue((self.root / "cache/www/assets" / name).exists(), name)
 
     def test_full_cache_package_without_busybox(self):
         """A package without bin/busybox (the v4 package, scripts/publish_ota.py): the room check
@@ -636,6 +683,41 @@ done
         self.assertNotIn("on /cache", r.stdout)
         self.assertEqual(self.version(), NEW_VER)
 
+    def test_new_app_replaced_whole(self):
+        """The new app (www/app, served at /app/) replaces the installed one whole: its old hashed
+        bundle goes, and counts as freed in the room check (/cache has no room for both)"""
+        self.stock_layout()
+        self.write(self.root / "cache/www/app/index.html.gz", "old app\n")
+        self.write(self.root / "cache/www/app/assets/index-old-app.js.gz", "o" * 300 * 1024)
+        self.new_files["www/app/index.html.gz"] = "new app\n"
+        self.new_files["www/app/assets/index-new-app.js.gz"] = "n" * 300 * 1024
+        del self.new_files["bin/busybox"]
+        self.serve_bundle()
+        used = sum(f.stat().st_size for f in (self.root / "cache").rglob("*") if f.is_file())
+        r = self.run_apply(cache_budget=used + 100 * 1024 + self.RESERVE, data_budget=self.data_used() + 4 * 1024 * 1024)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.root / "cache/www/app/index.html.gz").read_text(), "new app\n")
+        self.assertTrue((self.root / "cache/www/app/assets/index-new-app.js.gz").exists())
+        self.assertFalse((self.root / "cache/www/app/assets/index-old-app.js.gz").exists())
+        self.assertEqual((self.root / "cache/www/index.html.gz").read_text(), "new index\n")
+        self.assertEqual(self.version(), NEW_VER)
+
+    def test_web_ui_without_the_new_app_removes_it(self):
+        """A web UI without the app (an older version) leaves no app newer than itself at /app/,
+        and the app's files count as freed in the room check"""
+        self.stock_layout()
+        self.write(self.root / "cache/www/app/index.html.gz", "old app\n")
+        self.write(self.root / "cache/www/app/assets/index-old-app.js.gz", "o" * 300 * 1024)
+        self.new_files["www/assets/index-big.js.gz"] = "n" * 300 * 1024
+        del self.new_files["bin/busybox"]
+        self.serve_bundle()
+        used = sum(f.stat().st_size for f in (self.root / "cache").rglob("*") if f.is_file())
+        r = self.run_apply(cache_budget=used + 100 * 1024 + self.RESERVE, data_budget=self.data_used() + 4 * 1024 * 1024)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse((self.root / "cache/www/app").exists())
+        self.assertEqual((self.root / "cache/www/index.html.gz").read_text(), "new index\n")
+        self.assertEqual(self.version(), NEW_VER)
+
     def test_room_check_follows_the_peak(self):
         """The check asks for the highest point of the one-at-a-time install (plus 64 KB), not
         for every new file at once: /data with room for the largest new file beside the others
@@ -647,9 +729,9 @@ done
         targets["config/cacert.pem"] = self.data / "cacert.pem"
         growth = sum(len(self.new_files[k]) - (p.stat().st_size if p.exists() else 0) for k, p in targets.items())
         largest = max(len(self.new_files[k]) for k in targets)
-        fits = self.data_used() + growth + largest + 68 * 1024
+        fits = self.data_used() + growth + largest + 68 * 1024 + self.RESERVE
         all_at_once = self.data_used() + sum(len(self.new_files[k]) for k in targets)
-        self.assertGreater(all_at_once, fits)
+        self.assertGreater(all_at_once, fits - self.RESERVE)
         before = self.installed()
         r = self.run_apply(data_budget=fits - 60 * 1024, cache_budget=64 * 1024 * 1024)
         self.assertNotEqual(r.returncode, 0, r.stdout)
@@ -686,7 +768,7 @@ done
         targets["config/cacert.pem"] = self.data / "cacert.pem"
         growth = sum(len(self.new_files[k]) - (p.stat().st_size if p.exists() else 0) for k, p in targets.items())
         largest = max(len(self.new_files[k]) for k in targets)
-        fits = self.data_used() + growth + largest + 68 * 1024
+        fits = self.data_used() + growth + largest + 68 * 1024 + self.RESERVE
         self.assertGreater(3 * len(self.new_files["bin/hub_util"]), 68 * 1024 * 4)
         r = self.run_apply(data_budget=fits, cache_budget=64 * 1024 * 1024)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -790,13 +872,14 @@ done
         self.assertEqual(self.leftovers(), [])
 
     def test_modular_fallback_counts_the_web_ui_unpacked_over_the_old_one(self):
-        """www.tar.gz is unpacked over /cache/www with nothing removed first: a new hashed bundle
-        adds its whole size beside the old one. /cache without room for it is refused before
-        anything is written"""
+        """www.tar.gz is unpacked over /cache/www with nothing removed first but the new app,
+        which comes whole with the web UI: a new hashed bundle adds its whole size beside the old
+        one. /cache without room for it is refused before anything is written"""
         self.stock_layout()
         listed = ["hub_util", "hub_daemon"]
         self.serve_modular(listed, listed)
         self.write(self.root / "cache/www/assets/index-old.js.gz", "o" * 300 * 1024)
+        self.write(self.root / "cache/www/app/index.html.gz", "old app\n")
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w:gz") as tar:
             data = b"n" * (300 * 1024)
@@ -810,10 +893,13 @@ done
         self.assertNotEqual(r.returncode, 0, r.stdout)
         self.assertIn("KB on /cache", r.stdout)
         self.assertEqual(self.installed(), before)
-        # with room: installed, and the old bundle stays (the fallback removes nothing)
-        r = self.run_apply(data_budget=self.data_used() + 4 * 1024 * 1024, cache_budget=used + 400 * 1024)
+        self.assertTrue((self.root / "cache/www/app/index.html.gz").exists())
+        # with room: installed, the old bundle stays, and the old app goes (this web UI has none)
+        r = self.run_apply(data_budget=self.data_used() + 4 * 1024 * 1024, cache_budget=used + 400 * 1024 + self.RESERVE)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue((self.root / "cache/www/assets/index-new.js.gz").exists())
+        self.assertTrue((self.root / "cache/www/assets/index-old.js.gz").exists())
+        self.assertFalse((self.root / "cache/www/app").exists())
         self.assertEqual(self.version(), NEW_VER)
 
     def test_modular_fallback_keeps_the_applet_links(self):
@@ -850,6 +936,98 @@ done
             self.assertEqual(self.installed(), before)
             self.assertEqual(self.version(), OLD_VER)
 
+    def test_archive_removed_before_room_check(self):
+        """hub_ota.tar.gz is removed from tmpfs right after tar -xzf, before install_room_check"""
+        self.serve_bundle()
+        seen = self.root / "tmp" / "tarball_during_df"
+        df_wrap = self.root / "fakebin" / "df"
+        df_wrap.write_text(
+            f"#!/bin/sh\n"
+            f"if [ -e '{self.root}/tmp/ota_update/hub_ota.tar.gz' ]; then echo present; else echo gone; fi >> '{seen}'\n"
+            f"exec /bin/df \"$@\"\n"
+        )
+        df_wrap.chmod(0o755)
+        r = self.run_apply()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        lines = seen.read_text().splitlines()
+        self.assertTrue(lines, "df was not called")
+        self.assertTrue(all(l == "gone" for l in lines), lines)
+
+    def test_room_measure_failure_refused(self):
+        """An OOM-killed install_room_kb or flash_reserve_kb is refused cleanly in both layouts"""
+        for fn in ("install_room_kb", "flash_reserve_kb"):
+            for stock in (False, True):
+                with self.subTest(fn=fn, stock=stock):
+                    self.tearDown()
+                    self.setUp()
+                    if stock:
+                        self.stock_layout()
+                    self.serve_bundle()
+                    before = self.installed()
+                    text = self.script.read_text()
+                    self.script.write_text(text.replace(f"{fn}() {{\n", f"{fn}() {{\n  return 137\n", 1))
+                    r = self.run_apply(
+                        data_budget=self.data_used() + 4 * 1024 * 1024,
+                        cache_budget=64 * 1024 * 1024,
+                    )
+                    self.assertNotEqual(r.returncode, 0, r.stdout)
+                    self.assertIn(
+                        "[-] Could not measure the flash space the update needs. Nothing was changed: restart the Hub and run the update again.",
+                        r.stdout,
+                    )
+                    self.assertEqual(r.stderr, "")
+                    self.assertEqual(self.installed(), before)
+                    self.assertEqual(self.version(), OLD_VER)
+
+    def test_room_measure_failure_in_drop_icons_keeps_archive(self):
+        """If ICONS_GONE=1 room_need_kb answers nothing, drop_icons refuses and keeps the archive"""
+        budget = self.full_cache()
+        self.stock_layout()
+        self.new_files["bin/busybox"] = FAKE_BUSYBOX + "#" * (self.CACHE_SIZES["bin/busybox"] - len(FAKE_BUSYBOX) - 2) + "x\n"
+        self.serve_bundle()
+        before = self.installed()
+        text = self.script.read_text()
+        self.script.write_text(
+            text.replace(
+                "install_room_kb() {\n",
+                'install_room_kb() {\n  [ -n "$ICONS_GONE" ] && return 137\n',
+                1,
+            )
+        )
+        r = self.run_apply(cache_budget=budget, data_budget=self.data_used() + 4 * 1024 * 1024)
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(r.stderr, "")
+        self.assertTrue((self.root / "cache/icons.tar.gz").exists())
+        self.assertEqual(self.installed(), before)
+        self.assertEqual(self.version(), OLD_VER)
+
+    def test_room_measure_failure_after_drop_icons(self):
+        """If install_room_kb fails after drop_icons removed the icon archive, say so"""
+        budget = self.full_cache()
+        self.stock_layout()
+        self.new_files["bin/busybox"] = FAKE_BUSYBOX + "#" * (self.CACHE_SIZES["bin/busybox"] - len(FAKE_BUSYBOX) - 2) + "x\n"
+        self.serve_bundle()
+        before = self.installed()
+        text = self.script.read_text()
+        self.script.write_text(
+            text.replace(
+                "install_room_kb() {\n",
+                f"install_room_kb() {{\n  [ ! -e '{self.root}/cache/icons.tar.gz' ] && [ -z \"$ICONS_GONE\" ] && return 137\n",
+                1,
+            )
+        )
+        r = self.run_apply(cache_budget=budget, data_budget=self.data_used() + 4 * 1024 * 1024)
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(r.stderr, "")
+        self.assertFalse((self.root / "cache/icons.tar.gz").exists())
+        self.assertIn(
+            "[-] Could not measure the flash space the update needs. The icon archive was removed (see above); nothing else was changed. Restart the Hub and run the update again.",
+            r.stdout,
+        )
+        self.assertNotIn("Nothing was changed", r.stdout)
+        before.pop("cache/icons.tar.gz", None)
+        self.assertEqual(self.installed(), before)
+        self.assertEqual(self.version(), OLD_VER)
 
     def run_repair(self) -> subprocess.CompletedProcess[str]:
         env = {"PATH": f"{self.root / 'fakebin'}:/usr/bin:/bin", "UPD_SERVE": str(self.root / "serve")}

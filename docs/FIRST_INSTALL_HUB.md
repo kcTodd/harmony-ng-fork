@@ -7,13 +7,13 @@ This guide walks you through rooting and installing **Harmony-NG** (`hub_daemon`
 ## 1. Prerequisites & Getting the Files
 
 ### Hardware & Network Requirements
-- **Harmony Hub**: Standard Hub (Model O-R0004, USB `046D:C129`) or Harmony Pro 2400 (PoE/RJ45, USB `046D:C132`).
-- **Micro-USB Cable**: Data-capable cable (not charge-only).
+- **Harmony Hub**: Standard Hub (Model O-R0004, USB `046D:C129`) or Harmony Pro 2400 (PoE/RJ45 Ethernet; Micro-USB port is power-only with no USB data).
+- **Micro-USB Cable**: Data-capable cable (not charge-only) for Standard Hub.
 - **Host PC**: Windows 10/11, macOS, or Linux.
 - **Python 3.13 or newer**: Installed on host PC (no external libraries needed; uses standard library). Ubuntu 24.04 and Debian 12 ship an older Python: there, install 3.13 from python.org or with `uv python install 3.13`.
 - **OpenSSH client**: `ssh`, `scp` and `ssh-keygen` in the PATH. The tools run these programs.
 - **7-Zip** (`7z` or `7zz` in the PATH): only for the icon archive of the deploy (section 4).
-- **Linux only**: the kernel binds no driver to Logitech's Harmony USB IDs (046D:C110-C14F are ignored on purpose), so there is no `/dev/hidraw*` node; the tools open the USB device node `/dev/bus/usb/<bus>/<device>` directly. No package is needed, only read and write access to that node: run the USB tools with `sudo`, or add a udev rule as `/etc/udev/rules.d/60-harmony.rules`, run `sudo udevadm control --reload` and connect the device again. This rule gives the user logged in at the desktop access:
+- **Linux only**: the kernel binds no driver to Logitech's Harmony USB IDs (046D:C110-C14F are ignored on purpose), so there is no `/dev/hidraw*` node; the tools open the USB device node `/dev/bus/usb/<bus>/<device>` directly. No package is needed, only read and write access to that node: run the USB tools with `sudo`, or install the udev rule [`tools/udev/60-harmony.rules`](../tools/udev/60-harmony.rules) (in the checkout and in `tools/udev/` of both release bundles): `sudo cp tools/udev/60-harmony.rules /etc/udev/rules.d/`, run `sudo udevadm control --reload` and connect the device again. A distribution package can install the same file in `/usr/lib/udev/rules.d/`. Its rule gives the user logged in at the desktop access:
   ```
   SUBSYSTEM=="usb", ATTR{idVendor}=="046d", ATTR{idProduct}=="c129|c12b|c132", TAG+="uaccess"
   ```
@@ -41,8 +41,8 @@ cd harmony-ng
 
 # 0. Bootlin MIPS toolchain (the one the release build uses), unpacked into build/toolchains/
 mkdir -p build/toolchains
-curl -fsSLO https://toolchains.bootlin.com/downloads/releases/toolchains/mips32/tarballs/mips32--uclibc--stable-2017.05-toolchains-1-1.tar.bz2
-tar -xjf mips32--uclibc--stable-2017.05-toolchains-1-1.tar.bz2 -C build/toolchains/
+curl -fsSLO https://toolchains.bootlin.com/downloads/releases/toolchains/mips32/tarballs/mips32--uclibc--stable-2026.08-1.tar.xz
+tar -xJf mips32--uclibc--stable-2026.08-1.tar.xz -C build/toolchains/
 
 # 1. Compile MIPS userspace binaries (no target = "all"; the "hub" target leaves out
 #    hub_btstack, and the deploy then installs no Bluetooth daemon). Fetches BTstack with git.
@@ -54,7 +54,7 @@ cd android-app && npm install && npm run build && cd ..
 ```
 
 > [!NOTE]
-> The automatic stock backup in `tools/root_hub_usb.py` needs a MIPS BusyBox with `tar` (the stock one has none). The release bundle ships it as `tools/bin/busybox`; a git checkout does not, so build it first with `LINK=static ./build/build_busybox.sh mips` (output: `payload/bin/busybox`), otherwise the root tool cannot take the backup.
+> The automatic stock backup in `tools/root_hub_usb.py` needs a MIPS BusyBox with `tar` (the stock one has none). The release bundle ships it as `tools/bin/busybox`; a git checkout does not, so build it first with `TOOLCHAIN_VER=2017.05 LINK=static ./build/build_busybox.sh mips` (output: `payload/bin/busybox_stock`), otherwise the root tool cannot take the backup. The stock 2.6.31 kernel needs this 2017.05 build (32-bit time): `LINK=static` alone builds the Linux 6.18 rescue BusyBox (`payload/bin/busybox`), whose `tar` cannot read a file there. The tools try the BusyBox on the Hub before they use it, and say when it does not run.
 
 ---
 
@@ -65,9 +65,12 @@ cd android-app && npm install && npm run build && cd ..
 
 If your Hub is running stock firmware with SSH disabled, use this one-time automated USB HID rooting procedure.
 
-### Step 2.1: Connect Hub via Micro-USB
-1. Connect the Harmony Hub directly to your host PC using a standard Micro-USB data cable.
-2. The Hub powers on and enumerates on USB as `046D:C129` (Standard Hub) or `046D:C132` (Harmony Pro 2400).
+### Step 2.1: Connect Hub via Micro-USB (Standard Hub)
+1. Connect the Standard Harmony Hub (`046D:C129`) directly to your host PC using a standard Micro-USB data cable.
+2. The Hub powers on and enumerates on USB as `046D:C129`.
+
+> [!NOTE]
+> **Harmony Pro 2400**: The Pro 2400's Micro-USB port is power-only (no USB HID/data). Use **Step 2.3: LAN Rooting (Harmony Pro 2400)** below instead of `root_hub_usb.py`.
 
 ### Step 2.2: Run Automated USB Root Tool
 Run the all-in-one root tool:
@@ -87,12 +90,12 @@ The tool automatically:
    [!] Hub firmware is 4.15.250, but latest official firmware is 4.15.600.
    [?] Download and install latest official firmware (4.15.600) first? (y/N):
    ```
-   If confirmed, it downloads the official firmware, flashes it cleanly via USB HID, waits for the reboot, and resumes rooting automatically. *(Pass `--skip-fw-check` to bypass).*
+   If confirmed, it downloads the official firmware, flashes it cleanly via USB HID, waits for the reboot, and resumes rooting automatically. A Hub that already runs the newest version (4.15.600, on skin 97 and on the Creemore Hub, skin 106) is not checked with Logitech at all. If Logitech's update service cannot be reached (no network, or its servers, which stopped answering in December 2026), the tool names the newest version and asks `Continue without the firmware check? (Y/n)`; `n` stops before any change to the Hub. *(Pass `--skip-fw-check` to bypass).*
 3. Configures Wi-Fi credentials over USB HID if `--wifi-ssid` is supplied.
 4. Stages the self-extracting MIPS Dropbear payload to `/sys/dropbear`.
 5. Arms the persistent boot trigger `/tde/enable` -> `/etc/tdeenable`.
 6. Sends reboot signal to `/sys/reboot`.
-7. Hub restarts with Dropbear SSH permanently enabled on port 22 on your local network, for key logins only (the key the tool installs; password logins are refused). A Hub rooted before this change gets key-only SSH from the first boot after harmony-ng is deployed; the server that already runs keeps its options until then.
+7. Hub restarts with Dropbear SSH permanently enabled on port 22 on your local network, for key logins when an Ed25519 key is present in `authorized_keys` (if no Ed25519 key is present, Harmony-NG falls back to the factory Hub `unitid` password). A Hub rooted before this change gets key-only SSH from the first boot after harmony-ng is deployed; the server that already runs keeps its options until then.
 8. **Automatically backs up stock partitions**: Streams the entire `/cache` and `/data` partitions to `backups/stock_hub_backup_<timestamp>.tar` and `backups/stock_hub_backup_latest.tar`, and on the first run also `backups/golden_hub_backup.tar` (uncompressed tar; no gzip is used to avoid memory/CPU exhaustion and BusyBox compression incompatibilities on embedded MIPS).
 
 What the root step changes on the Hub besides SSH: it empties the root password in `/etc/passwd` and turns the stock watchdog daemon off (`/etc/nowatchdog`). The backup of step 8 is a tar of the `/cache` and `/data` directories, taken after these changes, and `/etc` and `/usr`, which live on the same flash as `/data`, are not in it: it is a copy of the stock `/cache` and `/data` contents, not an image of the whole Hub.
@@ -107,14 +110,34 @@ What the root step changes on the Hub besides SSH: it empties the root password 
 > Other subcommands and options: `check --all-skins` (every known skin), `download` (`--target hub|remote`, `--skin <id>`, `--out-dir <folder>`, `--extract-ezhex`), and for `flash`: `--firmware <file.hfw2>`, `--dry-run` (checks the bundle, writes nothing) and `--yes` (no confirmation question). Downloads go to the `firmware/` folder next to `tools/`.
 > Certificates: queries and downloads always check certificates, with the system CA store first, then the `certifi` package when installed, then the CA file shipped with the tools (`config/cacert.pem` in a release bundle). `check-certs` says which one verifies Logitech's service; `install-certs` installs root certificates for Python (the python.org macOS installer, otherwise `pip install certifi`) and does nothing when the system store already works.
 
-What the root tool needs, and when it stops:
-- It reads the Hub's Wi-Fi state over USB. When the Hub is not connected, it asks for the SSID and the password, and stops without rooting if the Hub is not connected 40 seconds later.
-- It stops without rooting when the PC cannot reach the Hub's address on port 8088 or 22, so the PC and the Hub must be on the same network.
+What `tools/root_hub_usb.py` needs, and when it stops:
+- It reads the Hub's Wi-Fi state over USB. When the Hub is not connected, it asks for the SSID and the password, and stops without rooting if the Hub is not connected 40 seconds later. A Hub that reports itself connected but gives no address over USB (seen right after plugging it in) is asked again for up to 10 seconds, also after the Wi-Fi settings were sent; when it still gives none, the tool tries the address of `--hub-ip`, and takes it only when a Hub answers there (see below): that address did not come from the Hub and can be out of date.
+- It stops without rooting when the PC cannot reach the Hub's address on port 8088 or 22, so the PC and the Hub must be on the same network. When the Hub does not answer at its address, the tool scans the local /24 networks for hosts with port 8088 or 22 open and takes only one that answers as a stock Hub on 8088: a JSON answer of the Hub's local API (the tool waits up to 6 seconds for it, and asks the Hub directly, without any proxy set on the PC). The Hub on USB runs the stock firmware, so it answers there; a host with only port 22 open is skipped, Dropbear included. Other devices are skipped this way: a TP-Link Omada controller serves its web page on 8088, OpenWrt routers and Hubs that run Harmony-NG answer only on 22. The Hub's own address is scanned with the rest when it did not answer the first connects (a Hub busy on USB can be slow to accept). When two or more Hubs answer, on either port, the tool takes none and asks for the address of the Hub on USB with `--hub-ip`. A `--hub-ip` that answers is taken only when it answers as a stock Hub. `restore_stock.py` finds the Hub's address the same way.
 - The stock backup of step 8 is taken only when SSH answers within 60 seconds after the reboot. If the tool prints a timeout instead, no backup was taken.
+- When the stock backup was not made (no SSH after the reboot, no known LAN address, or no BusyBox that runs on the Hub), the tool ends with a warning. With `--no-reboot` no backup is taken either: the tool says to run `--backup-only` after the reboot. Fix the cause, then take only the backup, without rooting again: `python tools/root_hub_usb.py --backup-only --hub-ip <ip>` (or `python tools/root_hub_lan.py <ip> --backup-only`). Do this before deploying anything: `--backup-only` refuses a Hub that is no longer stock (Harmony-NG in `/data`, or the Linux 6.18 system), and then prints no warning, since running it again cannot help. When the check itself does not complete, nothing is saved and running `--backup-only` again is right. It logs in with the key the Hub was rooted with (`--pubkey`, or the owner key in `~/.ssh`) and never creates a new one. When `backups/stock_hub_backup_latest.tar` is already there it is kept, and the tool prints the new archive's name for `restore_stock.py --backup <file>`. `tools/backup_hub.py` is no substitute: it saves a few configuration paths, not `/cache` and `/data` whole, so `restore_stock.py` cannot bring back the stock state from it.
 
-Other options of `tools/root_hub_usb.py`: `--pubkey <file.pub>` (authorize this key, an Ed25519 key only: the Hub's SSH server takes no RSA or ECDSA key; default: the newest `~/.ssh/harmony_owner_*.pub`, created as `harmony_owner_ed25519` when there is none), `--wifi-pass <password>` or the environment variable `HARMONY_WIFI_PASS` (instead of the password prompt), `--wifi-enc` (default `WPA2-PSK`; `NONE` or `OPEN` for a network without a password), `--wifi-only` (set up Wi-Fi and reboot, without SSH), `--no-reboot` and `--no-backup`.
+Other options of `tools/root_hub_usb.py`: `--pubkey <file.pub>` (authorize this key, an Ed25519 key only: the Hub's SSH server takes no RSA or ECDSA key; default: the newest `~/.ssh/harmony_owner_*.pub`, created as `harmony_owner_ed25519` when there is none), `--wifi-pass <password>` or the environment variable `HARMONY_WIFI_PASS` (instead of the password prompt), `--wifi-enc` (default `WPA2-PSK`; `NONE` or `OPEN` for a network without a password), `--wifi-only` (set up Wi-Fi and reboot, without SSH), `--no-reboot`, `--no-backup` and `--backup-only` (with `--hub-ip`: only the stock backup of a Hub rooted earlier).
 
-### Step 2.3: Verify SSH Access
+### Step 2.3: LAN Rooting (Harmony Pro 2400)
+Because the Harmony Pro 2400 has no USB data port and mounts `/` as read-only SquashFS, root it over Ethernet/LAN using `tools/root_hub_lan.py`:
+
+1. **Factory reset** the Pro 2400 (clears cloud auth so the local `setup.firmware?packageremove` path is permitted).
+2. **Connect Ethernet**: Plug the Pro 2400 into your network via RJ45/PoE so `eth1` obtains an IP address.
+3. **Run the LAN root tool**:
+   ```bash
+   python tools/root_hub_lan.py <YOUR_HUB_IP>
+   ```
+   What `tools/root_hub_lan.py` does, needs, and leaves:
+   - Requires the Hub's IP (argument or prompt) and reachability on port `5222` or `8088`.
+   - If the Hub is unprovisioned and `5222` is closed, provisions offline `mode=2` over HTTP `8088`, sets `enableXMPP=1` (left enabled until Harmony-NG replaces stock `luaworks`), or falls back to HTTP `8088` POST.
+   - Stages Dropbear directly under `/data/dropbear` (without needing `/etc/tdeenable` when `/` is read-only), waits up to 45 s for port `22`, backs up `/cache` and `/data` unless `--no-backup` (the summary says whether the stock backup was made), and opens an interactive root shell unless `--no-shell`.
+   - On read-only `/` hardware (Pro 2400), SSH is **session-only** until you deploy Harmony-NG (`deploy_hub.py` or `install_kernel6.py`); do not reboot before deploying.
+   - Options: `--pubkey`, `--dropbear-binary`, `--xmpp-port`, `--hbus-port`, `--domain`, `--chunk-size`, `--no-backup`, `--backup-only` (only the stock backup of a Hub rooted earlier), `--no-shell`, `--dry-run`, `--reset-host-key`.
+
+> [!NOTE]
+> **Harmony Pro 2400 (Supported & Tested)**: The Pro 2400 has no USB data port (power-only Micro-USB) and is rooted over LAN (`Step 2.3`). Both stock-kernel Harmony-NG 3.x and Linux 6.18 / v4.0.0 (with `tag_ar9331.ko` / `CONFIG_NET_DSA_AR9331`) are supported.
+
+### Step 2.4: Verify SSH Access
 Test SSH connectivity over your local network:
 ```bash
 ssh -i ~/.ssh/harmony_owner_ed25519 root@<YOUR_HUB_IP>
@@ -132,7 +155,9 @@ backups/stock_hub_backup_<timestamp>.tar
 backups/stock_hub_backup_latest.tar
 ```
 
-When `backups/golden_hub_backup.tar` does not exist yet, the root tool also copies the archive to that name; later runs never replace it. Every run replaces `stock_hub_backup_latest.tar`: after a factory reset and a new rooting it holds the reset Hub, and the backup with your stock configuration is the dated file (or the golden one).
+`backups/` is the folder in the checkout or release bundle the tools run from. Every tool that writes or reads backups takes `--backup-dir <folder>` to use another folder, and the `HNG_BACKUP_DIR` environment variable does the same for every run; `--backup-dir` comes first and is handed on to the tools a tool runs (`factory_reset.py` runs `restore_stock.py`). Tools installed outside a checkout or bundle, for example by a distribution package, keep their backups in `$XDG_STATE_HOME/harmony-ng/backups` (`~/.local/state/harmony-ng/backups` when `XDG_STATE_HOME` is not set), a folder only your account can open. When the backups are kept outside the checkout or bundle, a `backups/<name>` path from this guide that is not in the current folder is looked up in that folder.
+
+When `backups/golden_hub_backup.tar` does not exist yet, the root tool also copies the archive to that name; later runs never replace it. Every rooting run replaces `stock_hub_backup_latest.tar` (`--backup-only` keeps an existing one): after a factory reset and a new rooting it holds the reset Hub, and the backup with your stock configuration is the dated file (or the golden one).
 
 > [!NOTE]
 > **No gzip compression**: Backups and restores use uncompressed tar archives (`.tar`, not `.tar.gz`). The embedded BusyBox on the Hub has limited RAM and flash bandwidth; omitting gzip avoids CPU exhaustion and out-of-memory kernel panics during tar extraction.
@@ -353,14 +378,14 @@ python tools/restore_stock.py --backup backups/stock_hub_backup_latest.tar
 python tools/restore_stock.py --pure-stock
 ```
 
-`restore_stock.py` looks for the Hub on USB only as `046D:C129` (standard Hub). On a **Harmony Pro 2400** (`046D:C132`) it reports the Hub as not found: with SSH still working, run it with `--skip-usb-root --hub-ip <YOUR_HUB_IP>`. After a factory reset, root the Pro 2400 again first with `python tools/root_hub_usb.py --no-backup` (without `--no-backup` that run replaces `stock_hub_backup_latest.tar` with a backup of the reset Hub), then run `restore_stock.py` with `--skip-usb-root --hub-ip <YOUR_HUB_IP>`.
+`restore_stock.py` looks for the Hub on USB only as `046D:C129` (standard Hub). On a **Harmony Pro 2400** (no USB data port), with SSH still working, run it with `--skip-usb-root --hub-ip <YOUR_HUB_IP>`. After a factory reset, root the Pro 2400 again over LAN first with `python tools/root_hub_lan.py <YOUR_HUB_IP> --no-backup` (without `--no-backup` that run replaces `stock_hub_backup_latest.tar` with a backup of the reset Hub), then run `restore_stock.py` with `--skip-usb-root --hub-ip <YOUR_HUB_IP>`.
 
 This automated tool gains root over USB HID, terminates background processes, extracts your backed-up `/cache` and `/data` partitions (plain uncompressed tar stream, no gzip on Hub), flushes SPI flash, and cleanly reboots back into your configured stock Logitech system.
 
 What to expect when you run it:
 - It asks you to type `RESTORE` before it changes anything (`--force` skips the question).
 - Without `--backup` it takes `backups/stock_hub_backup_latest.tar`, else the newest `stock_hub_backup_*` file.
-- After a factory reset the Hub has no BusyBox with `tar`, so the tool copies one from the PC: `bin/busybox` of the release bundle. In a git checkout build it first with `./build/build_busybox.sh mips`; without it the restore stops.
+- After a factory reset the Hub has no BusyBox with `tar`, so the tool copies one from the PC: `tools/bin/busybox` of the release bundle. In a git checkout build it first with `TOOLCHAIN_VER=2017.05 LINK=static ./build/build_busybox.sh mips` (`payload/bin/busybox_stock`); without it the restore stops.
 - The PC must reach the Hub's Wi-Fi address (port 8088 or 22), so both must be on the same network. `--wifi-ssid`, `--wifi-pass` and `--wifi-enc` work as in the root tool.
 - When SSH on the Hub already works, `--skip-usb-root --hub-ip <YOUR_HUB_IP>` leaves out the USB step.
 

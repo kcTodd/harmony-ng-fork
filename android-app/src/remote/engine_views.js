@@ -157,11 +157,16 @@ export class RemoteEngineViews extends RemoteEngineBtInput {
       ? Boolean(btn.holdRepeat)
       : this.isRepeatableCommand(btn.command, btn.label);
 
+    const btnOpts = {
+      ...(btn.commandId ? { commandId: btn.commandId } : {}),
+      ...(btn.transport ? { transport: btn.transport } : {}),
+      ...(btn.plugin ? { plugin: btn.plugin } : {})
+    };
     const holdCtrl = this.attachHoldToRepeat(
       el,
       async (action = 'press') => {
         if (btn.deviceId && btn.command && this.onSendCallback) {
-          await this.onSendCallback(btn.deviceId, btn.command, action);
+          await this.onSendCallback(btn.deviceId, btn.command, action, btnOpts);
         }
       },
       isRepeatable
@@ -182,7 +187,7 @@ export class RemoteEngineViews extends RemoteEngineBtInput {
         this.triggerHaptic();
         el.classList.add('active-press');
         setTimeout(() => el.classList.remove('active-press'), 150);
-        this.onSendCallback(btn.deviceId, btn.command);
+        this.onSendCallback(btn.deviceId, btn.command, undefined, btnOpts);
       }
     });
 
@@ -204,9 +209,7 @@ export class RemoteEngineViews extends RemoteEngineBtInput {
     listContainer.className = 'commands-category-list';
     view.appendChild(listContainer);
 
-    const targetDevices = this.currentScope === 'device'
-      ? (this.currentTarget ? [this.currentTarget] : [])
-      : this.availableDevices;
+    const targetDevices = this.getRelevantScopeDevices();
 
     const renderList = (filterText) => {
       listContainer.innerHTML = '';
@@ -236,6 +239,11 @@ export class RemoteEngineViews extends RemoteEngineBtInput {
 
         filteredCmds.forEach(c => {
           const cmdName = c.name || c;
+          const cmdOpts = {
+            ...(c.id ? { commandId: c.id } : {}),
+            ...(c.transport ? { transport: c.transport } : {}),
+            ...(c.plugin ? { plugin: c.plugin } : {})
+          };
           const chip = document.createElement('button');
           chip.type = 'button';
           chip.className = 'btn btn-xs btn-ghost cmd-chip';
@@ -246,7 +254,7 @@ export class RemoteEngineViews extends RemoteEngineBtInput {
             chip,
             async (action = 'press') => {
               if (this.onSendCallback) {
-                await this.onSendCallback(dev.id, cmdName, action);
+                await this.onSendCallback(dev.id, cmdName, action, cmdOpts);
               }
             },
             isRepeatable
@@ -261,7 +269,7 @@ export class RemoteEngineViews extends RemoteEngineBtInput {
               await this.triggerHaptic();
               chip.classList.add('active-press');
               setTimeout(() => chip.classList.remove('active-press'), 150);
-              this.onSendCallback(dev.id, cmdName);
+              this.onSendCallback(dev.id, cmdName, undefined, cmdOpts);
             }
           });
           chipsGrid.appendChild(chip);

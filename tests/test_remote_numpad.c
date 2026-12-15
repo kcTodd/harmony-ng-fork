@@ -109,14 +109,15 @@ int main(void) {
     CHECK(distinct, "every key can be tapped");
     CHECK(numpad_key_at(2, 200) == -1 && numpad_key_at(120, 10) == -1, "the margins and the status bar are no key");
 
-    /* No activity: no number pad, the swipe does nothing */
+    /* No activity: no number pad, a right-to-left swipe skips to the device browser */
     snprintf(g_active_activity_id, sizeof(g_active_activity_id), "-1");
     g_current_view = VIEW_DEVICES;
     touch(200, 150, 60, 150);
-    CHECK(g_current_view == VIEW_DEVICES, "no number pad without a running activity");
+    CHECK(g_current_view == VIEW_DEVICE_BROWSER, "no number pad without a running activity");
 
     /* A right-to-left swipe on the activity's commands opens the number pad */
     snprintf(g_active_activity_id, sizeof(g_active_activity_id), "40001");
+    g_current_view = VIEW_DEVICES;
     touch(200, 150, 60, 150);
     CHECK(g_current_view == VIEW_NUMPAD, "a right-to-left swipe opens the number pad");
 
@@ -136,9 +137,11 @@ int main(void) {
     touch(120, 10, 120, 10); /* the status bar: no key */
     CHECK(drain(kf, 16) == 0, "a tap outside the keys sends nothing");
 
-    /* A swipe on the pad is no key either; left to right goes back to the commands */
+    /* A swipe on the pad is no key either; right to left advances to devices, left to right returns to commands */
     touch(200, 150, 60, 150);
-    CHECK(drain(kf, 16) == 0 && g_current_view == VIEW_NUMPAD, "a right-to-left swipe on the pad does nothing");
+    CHECK(drain(kf, 16) == 0 && g_current_view == VIEW_DEVICE_BROWSER,
+          "a right-to-left swipe on the pad advances to the device browser with no RF key sent");
+    CHECK(numpad_open() && g_current_view == VIEW_NUMPAD, "numpad_open() re-opens the pad");
     touch(60, 150, 200, 150);
     CHECK(g_current_view == VIEW_DEVICES && drain(kf, 16) == 0, "a left-to-right swipe goes back to the commands");
 
@@ -159,14 +162,63 @@ int main(void) {
     remote_follow_hub_activity("-1");
     CHECK(g_current_view == VIEW_ACTIVITIES, "a stopped activity goes home");
 
-    /* A right-to-left swipe opens the pad from the activity's commands only */
+    /* A right-to-left swipe advances along the primary pages (home -> commands -> pad ->
+     * device browser -> settings) while an activity runs, and skips commands when powered off */
+    int saved_acts = g_activity_count;
+    g_activity_count = 1;
+    snprintf(g_activities[0].id, sizeof(g_activities[0].id), "%s", "40001");
+    snprintf(g_activities[0].name, sizeof(g_activities[0].name), "Watch TV");
     snprintf(g_active_activity_id, sizeof(g_active_activity_id), "%s", "40001");
     g_current_view = VIEW_ACTIVITIES;
+    g_selected_device_cmd = 3;
+    g_confirm_pending_idx = 0;
+    g_confirm_pending_deadline_ms = get_monotonic_ms() + 4000;
+    show_notice("Press OK to confirm", 3000);
     touch(200, 150, 60, 150);
-    CHECK(g_current_view != VIEW_NUMPAD, "a right-to-left swipe on home does not open the pad");
+    CHECK(g_current_view == VIEW_DEVICES && g_selected_device_cmd == 0 &&
+          g_confirm_pending_idx == -1 && g_confirm_pending_deadline_ms == 0 &&
+          g_notice_msg[0] == '\0' && g_notice_until_ms == 0,
+          "a right-to-left swipe on home opens the running activity's commands and clears pending confirm");
+    touch(200, 150, 60, 150);
+    CHECK(g_current_view == VIEW_NUMPAD, "a second right-to-left swipe advances to the pad");
+    touch(200, 150, 60, 150);
+    CHECK(g_current_view == VIEW_DEVICE_BROWSER && g_browse_dev == -1,
+          "a right-to-left swipe on the pad advances to the device browser");
+    touch(200, 150, 60, 150);
+    CHECK(g_current_view == VIEW_SETTINGS && g_settings_subview == SETTINGS_VIEW_CATEGORIES,
+          "a right-to-left swipe on the root device browser advances to settings");
+    touch(200, 150, 60, 150);
+    CHECK(g_current_view == VIEW_SETTINGS, "a right-to-left swipe on settings stays at the end");
+    touch(60, 150, 200, 150);
+    CHECK(g_current_view == VIEW_ACTIVITIES, "left-to-right from settings categories returns to home");
+    touch(200, 150, 60, 150); /* home -> commands */
+    touch(200, 150, 60, 150); /* commands -> pad */
+    touch(60, 150, 200, 150);
+    CHECK(g_current_view == VIEW_DEVICES, "left-to-right from pad returns to commands");
+    touch(60, 150, 200, 150);
+    CHECK(g_current_view == VIEW_ACTIVITIES, "left-to-right from commands returns to home");
+    touch(60, 150, 200, 150);
+    CHECK(g_current_view == VIEW_ACTIVITIES, "left-to-right on home stays on home");
+    snprintf(g_active_activity_id, sizeof(g_active_activity_id), "-1");
+    g_confirm_pending_idx = 0;
+    g_confirm_pending_deadline_ms = get_monotonic_ms() + 4000;
+    show_notice("Press OK to confirm", 3000);
+    touch(200, 150, 60, 150);
+    CHECK(g_current_view == VIEW_DEVICE_BROWSER && g_confirm_pending_idx == -1 &&
+          g_confirm_pending_deadline_ms == 0 && g_notice_msg[0] == '\0' && g_notice_until_ms == 0,
+          "a right-to-left swipe on home when powered off skips commands to device browser and clears confirm");
+    g_active_activity_id[0] = '\0';
+    g_current_view = VIEW_ACTIVITIES;
+    touch(200, 150, 60, 150);
+    CHECK(g_current_view == VIEW_DEVICE_BROWSER, "empty activity id also skips commands to device browser");
+    snprintf(g_active_activity_id, sizeof(g_active_activity_id), "%s", "40001");
     g_current_view = VIEW_DEVICE_BROWSER;
+    g_browse_dev = 0;
     touch(200, 150, 60, 150);
-    CHECK(g_current_view != VIEW_NUMPAD, "a right-to-left swipe in the devices does not open the pad");
+    CHECK(g_current_view == VIEW_DEVICE_BROWSER && g_browse_dev == 0,
+          "a right-to-left swipe inside a device stays inside that device");
+    g_browse_dev = -1;
+    g_activity_count = saved_acts;
 
     /* A report during a config sync: the activity is set under the sync screen. The pad of the
      * same activity stays, another activity or a stop does not leave the pad up */
@@ -210,21 +262,45 @@ int main(void) {
     g_browse_dev = -1;
     handle_navigation_key(149, 1); /* Prev tab from the devices */
     CHECK(g_current_view == VIEW_NUMPAD, "Prev tab goes from the devices to the number pad");
-    snprintf(g_active_activity_id, sizeof(g_active_activity_id), "-1");
+    g_numpad_enabled = false;
     g_current_view = VIEW_DEVICE_BROWSER;
-    handle_navigation_key(149, 1);
-    CHECK(g_current_view == VIEW_DEVICES, "without an activity Prev tab from the devices skips the pad");
-    g_current_view = VIEW_DEVICES;
+    g_browse_dev = -1;
+    handle_navigation_key(149, 1); /* Prev tab from devices with activity running and pad off */
+    CHECK(g_current_view == VIEW_DEVICES, "Prev tab from the devices with pad off goes to commands");
+    g_numpad_enabled = true;
+    snprintf(g_active_activity_id, sizeof(g_active_activity_id), "-1");
+    int saved_nav_acts = g_activity_count;
+    g_activity_count = 1;
+    snprintf(g_activities[0].id, sizeof(g_activities[0].id), "%s", "40001");
+    snprintf(g_activities[0].name, sizeof(g_activities[0].name), "Watch TV");
+    g_current_view = VIEW_SETTINGS;
+    g_settings_subview = SETTINGS_VIEW_CATEGORIES;
     handle_navigation_key(203, 1);
-    CHECK(g_current_view == VIEW_DEVICE_BROWSER, "without an activity Next tab skips the pad");
+    CHECK(g_current_view == VIEW_ACTIVITIES, "with configured activities Next tab from settings goes home");
+    g_current_view = VIEW_DEVICE_BROWSER;
+    g_browse_dev = -1;
+    handle_navigation_key(149, 1);
+    CHECK(g_current_view == VIEW_ACTIVITIES, "without an activity Prev tab from the devices goes home");
+    handle_navigation_key(203, 1);
+    CHECK(g_current_view == VIEW_DEVICE_BROWSER && g_browse_dev == -1,
+          "without an activity Next tab from home opens the devices");
+    g_activity_count = 0;
+    g_settings_subview = SETTINGS_VIEW_DISPLAY;
+    handle_navigation_key(149, 1);
+    CHECK(g_current_view == VIEW_SETTINGS && g_settings_subview == SETTINGS_VIEW_CATEGORIES,
+          "without an activity or configured activities Prev tab from the devices resets settings to categories");
+    handle_navigation_key(203, 1);
+    CHECK(g_current_view == VIEW_DEVICE_BROWSER && g_browse_dev == -1,
+          "without configured activities Next tab from settings goes to devices");
+    g_activity_count = saved_nav_acts;
     /* the pad left up with no activity (an activity report during a sync): its keys send nothing */
     g_current_view = VIEW_NUMPAD;
     numpad_press(1);
     CHECK(drain(kf, 16) == 0, "without an activity a key of the pad sends nothing");
 
-    /* A key bound to an activity (button list atype 0x02) acts on the remote as the same hard key
-     * would: with Confirm activity on, the first tap asks, the second starts the switch; no key
-     * frame goes to the Hub either time */
+    /* A key bound to an activity (button list atype 0x02): g_confirm_activity applies ONLY to
+     * touchscreen activity switches, so an unflagged key starts the switch immediately while an
+     * explicit per-key confirm entry (RF_MSG_CONFIRM_KEY) asks for a second tap within 4s */
     snprintf(g_active_activity_id, sizeof(g_active_activity_id), "%s", "40001");
     g_physical_nav_enabled = false;
     init_act_triggers();
@@ -234,15 +310,26 @@ int main(void) {
     add_act_trigger(&help);
     g_confirm_activity = true;
     g_confirm_pending_rf_code = 0;
+    g_confirm_pending_btn_idx = -1;
     numpad_open();
     drain(kf, 16);
     key_centre(4, &x, &y); /* "5" */
     touch(x, y, x, y);
+    CHECK(drain(kf, 16) == 0 && g_is_switching_activity && strcmp(g_switching_target_id, "40002") == 0,
+          "touch-only confirm_activity does not block unflagged numpad/hard activity trigger");
+    g_is_switching_activity = false;
+    /* Now flag Number5 (0x22) for explicit per-key confirm on active context "40001" */
+    g_confirm_key_count = 1;
+    g_confirm_keys[0].code = 0x22;
+    snprintf(g_confirm_keys[0].ctx, sizeof(g_confirm_keys[0].ctx), "%s", "40001");
+    numpad_open();
+    touch(x, y, x, y);
     CHECK(drain(kf, 16) == 0 && g_confirm_pending_rf_code == 0x22 && !g_is_switching_activity,
-          "a key bound to an activity asks to confirm, as the hard key does");
+          "explicit per-key confirm asks on first press");
     touch(x, y, x, y);
     CHECK(drain(kf, 16) == 0 && g_is_switching_activity && strcmp(g_switching_target_id, "40002") == 0,
           "a second tap starts the switch to that activity");
+    g_confirm_key_count = 0;
     g_is_switching_activity = false;
     g_confirm_activity = false;
     numpad_open();
@@ -255,18 +342,80 @@ int main(void) {
     touch(x, y, x, y);
     n = drain(kf, 16);
     CHECK(n == 2 && kf[0].key == 0x1F && kf[1].key == 0x1F, "a key the Hub maps still goes to the Hub");
+    /* A flagged key the Hub maps: the first press sends nothing, not even its key-up (the Hub never
+     * saw the key-down); the second sends down and up */
+    g_confirm_key_count = 1;
+    g_confirm_keys[0].code = 0x1F;
+    snprintf(g_confirm_keys[0].ctx, sizeof(g_confirm_keys[0].ctx), "%s", "40001");
+    g_confirm_pending_rf_code = 0;
+    remote_key_down(0x1F);
+    remote_key_up(0x1F);
+    CHECK(drain(kf, 16) == 0 && g_confirm_pending_rf_code == 0x1F, "a flagged key's first press and its key-up send nothing");
+    remote_key_down(0x1F);
+    remote_key_up(0x1F);
+    n = drain(kf, 16);
+    CHECK(n == 2 && kf[0].key == 0x1F && kf[1].key == 0x1F, "the second press goes to the Hub, down and up");
+    /* OK (KEY_PROG1) while that key's confirm is pending sends the key, not OK's own action */
+    g_current_view = VIEW_DEVICES;
+    remote_key_down(0x1F);
+    remote_key_up(0x1F);
+    CHECK(drain(kf, 16) == 0 && g_confirm_pending_rf_code == 0x1F, "a flagged hard key waits for its confirm");
+    g_physical_nav_enabled = true; /* OK is a navigation key only with physical navigation on */
+    handle_navigation_key(148, 1);
+    g_physical_nav_enabled = false;
+    n = drain(kf, 16);
+    CHECK(n == 2 && kf[0].key == 0x1F && kf[1].key == 0x1F && g_confirm_pending_rf_code == 0,
+          "OK confirms the pending key: it goes to the Hub, down and up");
+    /* A start key while the remote browses a device keeps the activity's confirm (here the
+     * fallback's), whatever the device page says: the page turns Number5 off, the switch still waits */
+    g_confirm_key_count = 2;
+    g_confirm_keys[0].code = 0x22;
+    g_confirm_keys[0].off = false;
+    snprintf(g_confirm_keys[0].ctx, sizeof(g_confirm_keys[0].ctx), "%s", "-1");
+    g_confirm_keys[1].code = 0x22;
+    g_confirm_keys[1].off = true;
+    snprintf(g_confirm_keys[1].ctx, sizeof(g_confirm_keys[1].ctx), "%s", "d:7");
+    int saved_dev_count = g_rf_device_count;
+    char saved_dev_id[sizeof(g_rf_devices[0].id)];
+    snprintf(saved_dev_id, sizeof(saved_dev_id), "%s", g_rf_devices[0].id);
+    if (g_rf_device_count < 1) g_rf_device_count = 1;
+    snprintf(g_rf_devices[0].id, sizeof(g_rf_devices[0].id), "%s", "7");
+    g_browse_dev = 0;
+    g_current_view = VIEW_DEVICE_BROWSER;
+    g_confirm_pending_rf_code = 0;
+    g_is_switching_activity = false;
+    remote_key_down(0x22);
+    remote_key_up(0x22);
+    CHECK(drain(kf, 16) == 0 && !g_is_switching_activity && g_confirm_pending_rf_code == 0x22,
+          "browsing a device: a start key the page turns off still waits for its confirm");
+    g_current_view = VIEW_DEVICE_BROWSER; /* the notice may redraw, the view stays */
+    remote_key_down(0x22);
+    remote_key_up(0x22);
+    CHECK(g_is_switching_activity && strcmp(g_switching_target_id, "40002") == 0,
+          "browsing a device: the second press starts the switch");
+    g_is_switching_activity = false;
+    g_rf_device_count = saved_dev_count;
+    snprintf(g_rf_devices[0].id, sizeof(g_rf_devices[0].id), "%s", saved_dev_id);
+    g_browse_dev = -1;
+    g_current_view = VIEW_DEVICES;
+    g_confirm_pending_rf_code = 0;
+    g_confirm_keys[1].off = false;
+    g_confirm_key_count = 0;
     init_act_triggers();
 
-    /* The page dots in the status bar: the activity's two pages (commands, number pad), the one
-     * shown filled, so the swipe to the pad can be found; on no other screen */
+    /* The page dots in the status bar: shown on all primary pages (commands, number pad,
+     * optional favorites, devices, settings), hidden when Help or Sleep covers the page */
     int cur = -1;
     snprintf(g_active_activity_id, sizeof(g_active_activity_id), "%s", "40001");
     g_current_view = VIEW_DEVICES;
-    CHECK(activity_pages(&cur) == 2 && cur == 0, "the activity's commands: page 1 of 2");
+    int pages = activity_pages(&cur);
+    CHECK(pages >= 4 && cur == 0, "the activity's commands: first page dot when no activities listed");
     numpad_open();
-    CHECK(activity_pages(&cur) == 2 && cur == 1, "the number pad: page 2 of 2");
-    g_current_view = VIEW_GESTURES;
-    CHECK(activity_pages(NULL) == 0, "the gesture screen (pulled up, not a page): no dots");
+    CHECK(activity_pages(&cur) == pages && cur == 1, "the number pad: second page dot");
+    g_current_view = VIEW_DEVICE_BROWSER;
+    CHECK(activity_pages(&cur) == pages && cur == 2, "the device browser has its own page dot");
+    g_current_view = VIEW_SETTINGS;
+    CHECK(activity_pages(&cur) == pages && cur == 3, "the settings screen has its own page dot");
     g_current_view = VIEW_DEVICES;
     ui_help_start();
     CHECK(activity_pages(NULL) == 0, "Help over the activity's commands: no dots");
@@ -274,17 +423,15 @@ int main(void) {
     ui_sleep_open();
     CHECK(activity_pages(NULL) == 0, "the Sleep Timer over the activity's commands: no dots");
     ui_sleep_close();
-    g_current_view = VIEW_ACTIVITIES;
-    CHECK(activity_pages(NULL) == 0, "home: no dots of the activity");
     snprintf(g_active_activity_id, sizeof(g_active_activity_id), "-1");
-    g_current_view = VIEW_DEVICES;
-    CHECK(activity_pages(NULL) == 0, "no activity running: no dots");
+    g_current_view = VIEW_DEVICE_BROWSER;
+    CHECK(activity_pages(&cur) == 2 && cur == 0, "with no activity running and no activities, devices and settings keep dots");
     snprintf(g_active_activity_id, sizeof(g_active_activity_id), "%s", "40001");
 
     header_layout_t hl;
     header_layout(&hl);
-    int dx = page_dots_x(&hl, 2);
-    CHECK(dx >= HDR_GEAR_W && dx + PAGE_DOT_PITCH + PAGE_DOT_SIZE <= hl.link_x, "the dots sit between the gear and the link bars");
+    int dx = page_dots_x(&hl, pages);
+    CHECK(dx >= HDR_GEAR_W && dx + (pages - 1) * PAGE_DOT_PITCH + PAGE_DOT_SIZE <= hl.link_x, "the dots sit between the gear and the link bars");
     header_layout_t crowded = hl;
     crowded.update_x = HDR_GEAR_W + 10; /* an update badge, NAV and USB push everything left */
     CHECK(page_dots_x(&crowded, 2) == -1, "no dots when the status bar has no room for them");
@@ -293,11 +440,12 @@ int main(void) {
     int cx = page_dots_x(&crowded, 2);
     CHECK(cx >= HDR_GEAR_W && cx + PAGE_DOT_PITCH + PAGE_DOT_SIZE <= crowded.nav_x, "the dots move left of the NAV badge");
 
-    /* Drawn: the shown page's dot filled with the accent colour, the other one hollow */
+    /* Drawn: the shown page's dot filled with the accent colour, the other ones hollow */
     g_current_view = VIEW_NUMPAD;
     render_header();
+    int pitch = (pages > 4) ? 9 : PAGE_DOT_PITCH;
     int dot_y = 9 + 8; /* the middle of the dots: HDR_Y + 8 */
-    int x2 = dx + PAGE_DOT_PITCH + PAGE_DOT_SIZE / 2, x1 = dx + PAGE_DOT_SIZE / 2;
+    int x2 = dx + pitch + PAGE_DOT_SIZE / 2, x1 = dx + PAGE_DOT_SIZE / 2;
     CHECK(g_backbuffer[dot_y * FB_WIDTH + x2] == RGB_TEAL && g_backbuffer[dot_y * FB_WIDTH + x1] != RGB_TEAL,
           "on the number pad the second dot is filled, the first is not");
 

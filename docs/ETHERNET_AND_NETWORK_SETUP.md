@@ -13,8 +13,8 @@ Stock Logitech firmware permanently restricts the Harmony Hub to 2.4 GHz Wi-Fi (
   - Dynamically switches the USB controller to host mode (`start_usb_eth.sh` unloads the gadget drivers and loads `ehci-hcd`). On legacy Linux 2.6.31, it registers the dormant `ar7240-ehci.0` platform device via `register_ehci`; on Linux 6.18, USB host mode and high-speed EHCI are natively probed via upstream Device Tree.
   - Requires an **OTG Micro-USB Ethernet Adapter with Power Cable** to provide both 5V DC power and a 10/100 Mbps RJ45 port.
 - **Harmony Hub Pro 2400 (Native Onboard RJ45 & PoE)**:
-  - Features a dedicated onboard Atheros GMAC interface (**`eth1`**) wired to a physical RJ45 port with 802.3af Power-over-Ethernet (PoE) hardware.
-  - **No USB Host Mode Required**: USB controller remains permanently in **USB Gadget Mode (`046D:C132`)**, allowing full PC USB HID control and console access simultaneously with active wired networking!
+  - Features a dedicated onboard Atheros GMAC + AR9331 switch (**`eth1`** bridge over `eth0` + `lan0`–`lan3` on Linux 6.18) wired to a physical RJ45 port with 802.3af Power-over-Ethernet (PoE) hardware.
+  - **Power-Only Micro-USB**: On the Pro 2400, the Micro-USB port provides power only (no USB data/gadget enumeration). Onboard Ethernet (`eth1`) cannot be disabled, and a fallback Wi-Fi network is required during `deploy_hub.py`.
   - `network_manager.sh` detects onboard `eth1` automatically, manages routing and DNS transitions, and keeps the stock Logitech HAL notified via `/tmp/eth_conn_pipe`.
 - **Automatic Hotplug & Dynamic Failover**: The built-in network monitor (`network_manager.sh`) checks Ethernet PHY carrier state every 3 seconds:
   - **Ethernet Connected (Link Up)**: All traffic immediately migrates to Ethernet (`eth1` on Pro 2400; on a standard Hub the USB adapter's interface, usually `eth2`: `network_manager.sh` never takes `eth0` or `eth1` as a USB adapter). Subnet routes and default gateway are switched to the wired interface.
@@ -53,7 +53,7 @@ Because the Hub requires power through its Micro-USB connector, you need an **OT
 ```
 
 ### Supported USB Ethernet Chipsets
-The Linux 6.18 Hub system carries these drivers in its root file system (`build/kernel6/modules.list`): nothing is downloaded. With the Hub's USB port in host mode, `start_usb_eth.sh` reads the adapter's USB ID and loads its driver (`modprobe`, with the modules it needs). The kernel's drivers bind every ID of their family, so the list below is wider than the old stock-kernel builds.
+The Linux 6.18 Hub system carries these drivers in its root file system (`build/kernel6/modules.list`): nothing is downloaded (an adapter can be the Hub's only network; USB sticks and USB Wi-Fi adapters are downloaded packages, [KERNEL_PACKAGES.md](KERNEL_PACKAGES.md)). With the Hub's USB port in host mode, `start_usb_eth.sh` reads the adapter's USB ID and loads its driver (`modprobe`, with the modules it needs). The kernel's drivers bind every ID of their family, so the list below is wider than the old stock-kernel builds.
 
 > [!WARNING]
 > **Use a high-speed (USB 2.0, 480 Mbps) adapter, hub or OTG cable.** On the stock kernel a network adapter at full or low speed (USB 1.1, or behind a USB 1.1 hub as in some OTG cables) froze the Hub as soon as its driver waited for received data. Until this is tested on Linux 6.18, `start_usb_eth.sh` loads no network driver while such a device is on the bus and logs `runs at full or low speed (USB 1.1)`. Check the speed with `cat /sys/bus/usb/devices/*/speed` (`480` is high speed, `12` full speed).

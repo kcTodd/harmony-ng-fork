@@ -20,7 +20,7 @@ This guide covers initial USB rooting and installation of the **Harmony-NG** cus
 - **Host PC**: Windows 10/11, macOS, or Linux.
 - **USB network adapter with a static IP**: Windows needs the RNDIS driver; macOS and Linux need no driver. All need a static IP on the remote's subnet (see [`RNDIS_AND_NETWORK_SETUP.md`](RNDIS_AND_NETWORK_SETUP.md)).
 - **Python 3.13 or newer**: Installed on host PC (standard library only; USB HID goes through `ctypes` and, on Linux, the USB device node `/dev/bus/usb/<bus>/<device>`). Ubuntu 24.04 and Debian 12 ship an older Python: there, install 3.13 from python.org or with `uv python install 3.13`.
-- **Linux only**: the kernel binds no driver to Logitech's Harmony USB IDs (046D:C110-C14F are ignored on purpose), so there is no `/dev/hidraw*` node; the tools open the USB device node directly. They need read and write access to it: run them with `sudo`, or add the udev rule of [`FIRST_INSTALL_HUB.md`](FIRST_INSTALL_HUB.md) (Prerequisites, Linux), which covers the remote (`046d:c12b`) too. Without access the tools say that the device is on USB but may not be opened, and name the node.
+- **Linux only**: the kernel binds no driver to Logitech's Harmony USB IDs (046D:C110-C14F are ignored on purpose), so there is no `/dev/hidraw*` node; the tools open the USB device node directly. They need read and write access to it: run them with `sudo`, or install the udev rule `tools/udev/60-harmony.rules` as [`FIRST_INSTALL_HUB.md`](FIRST_INSTALL_HUB.md) (Prerequisites, Linux) says; it covers the remote (`046d:c12b`) too. Without access the tools say that the device is on USB but may not be opened, and name the node.
 - **OpenSSH client and `tar`**: `ssh`, `scp` and `ssh-keygen` in the PATH (the tools run these programs), and `tar`, which `deploy_remote.py` uses to pack the themes.
 
 ### Choose Your Installation Method
@@ -37,8 +37,8 @@ cd harmony-ng
 
 # Bootlin ARM toolchain (the one the release build uses), unpacked into build/toolchains/
 mkdir -p build/toolchains
-curl -fsSLO https://toolchains.bootlin.com/downloads/releases/toolchains/armv5-eabi/tarballs/armv5-eabi--uclibc--stable-2017.05-toolchains-1-1.tar.bz2
-tar -xjf armv5-eabi--uclibc--stable-2017.05-toolchains-1-1.tar.bz2 -C build/toolchains/
+curl -fsSLO https://toolchains.bootlin.com/downloads/releases/toolchains/armv5-eabi/tarballs/armv5-eabi--uclibc--stable-2026.08-1.tar.xz
+tar -xJf armv5-eabi--uclibc--stable-2026.08-1.tar.xz -C build/toolchains/
 
 # Compile ARM userspace binaries
 ./build/compile_all.sh remote
@@ -91,7 +91,7 @@ The tool automatically:
    [!] Remote firmware is 4.15.260, but latest official firmware is 4.15.330.
    [?] Download and install latest official firmware (4.15.330) first? (y/N):
    ```
-   If confirmed, it downloads the bundle to `firmware/remote_<skin>_<version>.hfw2` (named after the skin the remote reports, for example `remote_111_4.15.330.hfw2`), flashes it cleanly via USB HID, waits for the reboot, and resumes rooting automatically. *(Pass `--skip-fw-check` to skip the prompt and the update; the tool still asks Logitech's update service for the latest version once at start, to show the remote's state.)*
+   If confirmed, it downloads the bundle to `firmware/remote_<skin>_<version>.hfw2` (named after the skin the remote reports, for example `remote_111_4.15.330.hfw2`), flashes it cleanly via USB HID, waits for the reboot, and resumes rooting automatically. A remote that already runs 4.15.330 (the newest firmware Logitech published) is not checked with Logitech at all. If Logitech's update service cannot be reached (no network, or its servers, which stopped answering in December 2026), the tool names the newest version and asks `Continue without the firmware check? (Y/n)`; `n` stops before any change to the remote. *(Pass `--skip-fw-check` to skip the check, the prompt and the update; the start banner still shows the remote's skin and firmware version.)*
 4. **Dynamic Execution**: If already in USB Ethernet mode with SSH active, it reports the remote as online and ends. With only the stock HTTP port open, it skips HID staging and runs step 2 (permanent SSH, backup, then `remote_ui`). Otherwise, it stages the self-extracting Dropbear payload to `/sys/dropbear`, arms `/tde/enable`, and reboots into multi-user mode.
 5. **Post-Step Status**: Prints verified connection state upon completion.
 6. **SSH config**: prints a `Host 192.168.2.1 harmony-remote` entry (user `root`, the tool's key) for your `~/.ssh/config` when that file does not name `192.168.2.1` yet. With `--ssh-config` it appends the entry itself, so `ssh harmony-remote` works. Without the entry, pass the key: `ssh -i ~/.ssh/harmony_owner_ed25519 root@192.168.2.1`.
@@ -115,7 +115,7 @@ The tool automatically:
 
 ## 3. Stock Remote Backup (Automatic)
 
-As soon as SSH is up, `setup_remote.py` saves `/data`, `/opt/luadraws` and `/etc` of the remote to `backups/remote/remote_backup_<timestamp>.tar`, before the Harmony-NG runtime is installed. The first backup is also kept as `backups/remote/golden_remote_backup.tar`, which later runs never overwrite.
+As soon as SSH is up, `setup_remote.py` saves `/data`, `/opt/luadraws` and `/etc` of the remote to `backups/remote/remote_backup_<timestamp>.tar`, before the Harmony-NG runtime is installed. The first backup is also kept as `backups/remote/golden_remote_backup.tar`, which later runs never overwrite. `--backup-dir <folder>` or `HNG_BACKUP_DIR` puts `remote/` in another folder, and tools installed outside a checkout or bundle use `$XDG_STATE_HOME/harmony-ng/backups` ([where the backups are](FIRST_INSTALL_HUB.md#3-stock-backup--recovery-safety)).
 
 The stock BusyBox on the Elite, 950, Touch and Ultimate has no `tar`. The tool copies the project's own ARM BusyBox to `/tmp/busybox` (RAM) for the backup and removes it afterwards; nothing is written to flash. It looks for that BusyBox in `bin/` of the release bundle or in `remote/bin/` after `./build/build_busybox.sh arm`.
 
@@ -153,6 +153,25 @@ The script:
 3. Installs safe startup persistence into `/etc/init.d/rcS.local`.
 4. Disables the stock `luadraws` runtime to free `/dev/fb0` and `/dev/rfspi`, and deletes the stock `/data/resources/ActivityList.json`.
 5. Starts `remote_ui` with immediate vector graphics rendering. It restarts `remote_ui` without a reboot; it reboots the remote only with `--reboot`, or when an old process still holds the hardware watchdog.
+
+**A remote on the stock kernel (2.6.37).** This runtime is built for the Linux 6.18 system (64-bit time,
+`bin/platform` is `v4-time64`): `remote_ui`, `remote_sync` and the build's BusyBox do not run on the stock
+kernel. On such a remote `deploy_remote.py` (and step 2 of `setup_remote.py`) installs only the SSH
+programs, the scripts and `busybox_stock` (static, for the stock kernel) as `/data/busybox`, and keeps
+the stock programs as they are (instead of starting `remote_ui`): the stock UI starts at the next boot,
+so restart the remote if it shows no UI. SSH over USB on such a remote starts only at a boot with the USB
+cable connected, so restart it with the cable in before the switch. Then switch the remote with
+`python tools/install_remote_kernel6.py` (section 8) and run `deploy_remote.py` again for `remote_ui`
+(RF pairing in section 5 requires `remote_ui`).
+
+**The platform mark `/data/platform`.** The platform of the installed `remote_ui` (`v4` or
+`v4-time64`, the build's `bin/platform`). `deploy_remote.py` and `setup_remote.py` write it with
+`remote_ui` (not when they install only the stock-kernel tools), and `remote_ui` writes it itself at
+each start when it runs from `/data` (an RF update installs no mark of its own). At boot,
+`init.sh` and `rcS.local` read it on the stock kernel: with `v4-time64`, or without an executable
+`/data/remote_ui`, they keep the stock UI (a `v4-time64` `remote_ui` cannot run there). No file and
+a `remote_ui` counts as a `remote_ui` that runs on the stock kernel (`v4`, from before the mark). A
+factory reset (`factory_reset.sh`) removes it with the rest of the runtime.
 
 Other options: `--key <file>` (the SSH private key; default: the file named by `$SSH_KEY`, else the newest `~/.ssh/harmony_owner_*` key), `--user`, `--no-sync` (does not ask for a full configuration sync from the Hub after the start) and `--no-screen` (no-screen mode, for a remote with a broken screen).
 
@@ -221,6 +240,80 @@ the remote again (section 2).
 
 ---
 
+## 8. Linux 6.18 Kernel (Screen Remotes, Experimental)
+
+The screen remotes (Elite 950, Ultimate, Ultimate Home / Touch, Pro 2400 remote) share one board
+("Juniper", one stock kernel for all) and can run a Linux 6.18 kernel with its own small root file system instead of the stock
+2.6.37 one. Tested on an Elite 950 only so far; the others run the same kernel. Harmony-NG (`/data`) stays as it is. The switch writes the `kernel` UBI volume,
+writes the running stock kernel to `kernel2` (U-Boot starts `kernel2` when `kernel` is cut, so a
+cut write still boots a working stock system; the original `kernel2`, an older stock build, is
+only in the backup of the first run, so `--no-backup` loses it; a later run's backup has the
+kept stock kernel in `kernel2`) and adds `kernel6/` to the data volume. The stock
+system files stay untouched. Install a current Harmony-NG first (section 4): the tools use its `/data/busybox`,
+and the installer refuses an older `/data/init.sh` (it could not finish a factory reset started on 6.18).
+
+The release bundle (`harmony-remote-v*.zip`) has the built system in `kernel6/`: run
+`python tools/install_remote_kernel6.py` from the unpacked bundle and skip the build.
+
+Build (WSL or Linux):
+
+```bash
+bash build/build_busybox.sh arm                  # remote/bin/busybox (static, the rescue boot's)
+LINK=shared bash build/build_busybox.sh arm      # the root file system's BusyBox (shared C library)
+bash build/build_minimal_dropbear.sh arm         # the root file system's dropbear (shared C library)
+HOST_TOOLS=$HOME/kbuild6/tools bash build/build_kernel6_remote.sh
+HOST_TOOLS=$HOME/kbuild6/tools bash build/build_rootfs6_remote.sh
+```
+
+On a host without kmod, `HOST_DEPMOD=/path/to/depmod` names the `depmod` of the kernel build (default `/sbin/depmod`).
+
+The root file system's SSH server (dropbear) takes **Ed25519 keys only** (no RSA or ECDSA). Root's
+`authorized_keys` on the remote (`/home/root/.ssh/authorized_keys`) must hold an Ed25519 key before
+the install: `install_remote_kernel6.py` checks this and stops, with what to do, when there is none.
+
+Install or update, with the remote on USB (192.168.2.1):
+
+```bash
+python tools/install_remote_kernel6.py
+```
+
+On the stock kernel it first backs up every UBI volume to `backups/remote-<date>/` (about 120 MB,
+roughly 20 minutes over USB), then copies the files and writes the kernel. On 6.18 it updates
+the kernel and root file system. During the first switch it holds the older UI off with
+`kernel6/ui-upgrade-pending`: a 3.x UI uses stock-only power-supply paths and can mistake
+USB for disconnected on 6.18, stopping USB networking and SSH. It waits until the remote is
+back on 6.18. Run `python remote/deploy_remote.py` again to install the compatible UI and
+release that hold (from a release bundle: `python deploy_remote.py`). A failed deployment
+keeps the hold; a separately configured `kernel6/no-ui` marker is preserved. If the kernel write
+fails, keep the remote plugged in and run it again (`--no-backup` when the backup of that run is
+complete; a rerun's backup takes the stock kernel kept on the remote, as the cut `kernel` volume
+cannot be read). If the remote restarted first, it runs stock from `kernel2`: run the tool again from
+there, or `rollback_remote_kernel6.py` to write the stock kernel back to `kernel` and stay on stock.
+
+Back to the stock kernel:
+
+```bash
+python tools/rollback_remote_kernel6.py --backup backups/remote-<date>
+# without a backup: the stock kernel kept on the remote (kernel6/stock.uImage), or kernel2
+python tools/rollback_remote_kernel6.py
+python tools/rollback_remote_kernel6.py --kernel2
+```
+
+Add `--remove-files` to delete `kernel6/` from the data volume once the stock system is back.
+
+If `remote_ui` needs to be held off on Linux 6.18 (for example, to keep USB and SSH up while debugging a UI or driver issue), create `/kernel6/no-ui` on the stock system before switching (or `/mnt/data/kernel6/no-ui` on 6.18) and remove it once done. Without `remote_ui`, holding the **Off** (power) button for 8 seconds restarts the 6.18 system (`harmony_msp430`).
+
+A remote on the `v4-time64` Harmony-NG programs (64-bit time, which the stock kernel cannot run)
+first gets the v4 programs back (`remote_ui`, `remote_sync`, `busybox`), so it keeps Harmony-NG and
+SSH on the stock kernel. The previous `remote_ui` an RF update kept (`/data/remote_ui.bak`, a
+`v4-time64` build there) is removed, so `init.sh` never falls back to a program the stock kernel
+cannot run. The tool downloads the v4 remote bundle kept in the GitHub release `stock-remote`
+(the one of 4.0.0 beta3, the last v4 release: from the final 4.0.0 the releases are `v4-time64`)
+and checks it against that release's `sha256sums.txt`. Without internet, pass a v4 remote bundle:
+`--runtime harmony-remote-v4.x.y.tar.gz` (or its unpacked folder).
+
+---
+
 
 ## Appendix: Flash Storage Architecture & Memory Footprint
 
@@ -256,5 +349,5 @@ Other differences from the Elite 950:
 
 - **Skin 100.** Logitech's update service has no firmware entry for it; `setup_remote.py` looks up the remote firmware under skin 111 (the 4.15.330 remote bundle lists skin 100 among its intended devices).
 - **Touch controller.** The Synaptics ClearPad TM2176-003 reports `ABS_X` 0-782 and `ABS_Y` 0-1009 instead of screen pixels; `remote_ui` scales these to the 240x320 screen.
-- **Capacitive keys.** The star and home touch keys send `KEY_FAVORITES` (364) and `KEY_HOME` (102), like the Elite's capacitive buttons, and open **ACTIVITIES** and **DEVICES**. One touch can register as 2 or 3 presses.
+- **Capacitive keys.** The star and home touch keys send `KEY_FAVORITES` (364) and `KEY_HOME` (102), like the Elite's capacitive buttons. The star opens **ACTIVITIES**. Home opens **DEVICES** by default. To have Home open **ACTIVITIES**, choose **Settings → Touch → Home key → Activities**. One touch can register as 2 or 3 presses.
 - **No `tar`, `find` or `dd`** in the stock BusyBox (the same as on a stock Elite); `setup_remote.py` stages the project's own BusyBox in RAM for its backup, see section 3.

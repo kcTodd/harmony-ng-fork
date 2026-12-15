@@ -14,6 +14,7 @@
 #include <arpa/inet.h>
 
 #include "../payload/source/plugin_mgr.h"
+#include "../payload/source/tweetnacl.h"
 #include "../payload/source/cJSON.h"
 #include "../payload/source/http_util.h"
 
@@ -129,6 +130,42 @@ static int wait_port(int port) {
     return 0;
 }
 
+/* Writes the official catalog of the test server with one plugin of the given version, and with
+ * sign its signature by the test key (tests/ota_test_pubkey.txt) */
+static void put_official(const char *version, int sign) {
+    char repo[256];
+    snprintf(repo, sizeof(repo), "{\"plugins\": [{\"id\": \"offi\", \"version\": \"%s\"}]}", version);
+    write_file("/tmp/test_offi_srv/repository.json", repo, 0);
+    if (!sign) return;
+    unsigned char pk[32] = { OTA_EXTRA_PUBKEY }, sk[64], sm[512];
+    unsigned long long smlen = 0;
+    for (int i = 0; i < 32; i++) sk[i] = (unsigned char)(i + 1);
+    memcpy(sk + 32, pk, 32);
+    crypto_sign(sm, &smlen, (const unsigned char *)repo, strlen(repo), sk);
+    char hex[130];
+    for (int i = 0; i < 64; i++) snprintf(hex + 2 * i, 3, "%02x", sm[i]);
+    write_file("/tmp/test_offi_srv/repository.json.sig", hex, 0);
+}
+
+/* 1 when the reloaded marketplace lists plugin id once, in this version and verified state */
+static int market_has(const char *id, const char *version, int verified) {
+    int n = 0, ok = 0;
+    cJSON *cat = plugin_mgr_get_marketplace_catalog(1), *e;
+    cJSON_ArrayForEach(e, cat) {
+        if (strcmp(cJSON_GetObjectItemCaseSensitive(e, "id")->valuestring, id) != 0) continue;
+        n++;
+        ok = strcmp(cJSON_GetObjectItemCaseSensitive(e, "version")->valuestring, version) == 0 &&
+             cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(e, "verified")) == verified;
+    }
+    if (n != 1 || !ok) {
+        char *txt = cJSON_PrintUnformatted(cat);
+        fprintf(stderr, "expected %s %s verified=%d once, got %s\n", id, version, verified, txt);
+        free(txt);
+    }
+    cJSON_Delete(cat);
+    return n == 1 && ok;
+}
+
 static char *file_sha(const char *path, char out[65]) {
     char cmd[256];
     snprintf(cmd, sizeof(cmd), "sha256sum %s | cut -c1-64 > /tmp/test_sum", path);
@@ -199,9 +236,17 @@ int main(void) {
         { "{\"id\": \"ok\", \"version\": \"1\", \"entrypoint\": \"bin/drv\", \"device_definition\": {\"default_commands\": [{\"name\": \"H\", \"irKeyCode\": \"\"}]}}", "irKeyCode" },
         { "{\"id\": \"ok\", \"version\": \"1\", \"entrypoint\": \"bin/drv\", \"device_definition\": {\"default_commands\": [{\"name\": \"H\", \"irWhen\": \"a b\"}]}}", "irWhen" },
         { "{\"id\": \"ok\", \"version\": \"1\", \"entrypoint\": \"bin/drv\", \"device_definition\": {\"default_commands\": [{\"name\": \"H\", \"irWhen\": true}]}}", "irWhen" },
+        { "{\"id\": \"ok\", \"version\": \"1\", \"entrypoint\": \"bin/drv\", \"device_definition\": {\"optional_commands\": [{\"name\": \"L\", \"range\": [100, 1]}]}}", "range" },
+        { "{\"id\": \"ok\", \"version\": \"1\", \"entrypoint\": \"bin/drv\", \"device_definition\": {\"optional_commands\": [{\"name\": \"H\", \"irKeyCode\": \"\"}]}}", "irKeyCode" },
+        { "{\"id\": \"ok\", \"version\": \"1\", \"entrypoint\": \"bin/drv\", \"device_definition\": {\"optional_commands\": [{\"name\": \"H\", \"irWhen\": \"a b\"}]}}", "irWhen" },
         { "{\"id\": \"ok\", \"version\": \"1\", \"entrypoint\": \"bin/drv\", \"requires_libs\": \"libbearssl.so.0\"}", "must be an array" },
         { "{\"id\": \"ok\", \"version\": \"1\", \"entrypoint\": \"bin/drv\", \"requires_libs\": [\"../lib/x.so\"]}", "bad library name" },
         { "{\"id\": \"ok\", \"version\": \"1\", \"entrypoint\": \"bin/drv\", \"requires_libs\": [\"libnope.so.0\"]}", "does not have" },
+        { "{\"id\": \"ok\", \"version\": \"1\", \"entrypoint\": \"bin/drv\", \"needs\": \"ipv6\"}", "needs must be an array" },
+        { "{\"id\": \"ok\", \"version\": \"1\", \"entrypoint\": \"bin/drv\", \"needs\": [6]}", "bad entry" },
+        { "{\"id\": \"ok\", \"version\": \"1\", \"entrypoint\": \"bin/drv\", \"needs\": [\"zigbee\"]}", "does not provide" },
+        /* the reporter name of Home Assistant state reports (docs/API.md 13.4) */
+        { "{\"id\": \"ha\", \"version\": \"1\", \"entrypoint\": \"bin/drv\"}", "reserved" },
     };
     for (size_t i = 0; i < sizeof(bad_manifests) / sizeof(bad_manifests[0]); i++) {
         make_src("ok", "1", "exec sleep 300");
@@ -213,9 +258,19 @@ int main(void) {
             assert(0);
         }
     }
+    /* a manifest over the 32 KB cap is named as such, not as a missing one */
+    make_src("ok", "1", "exec sleep 300");
+    sh("{ printf '{\"id\": \"ok\", \"version\": \"1\", \"entrypoint\": \"bin/drv\", \"pad\": \"'; "
+       "i=0; while [ $i -lt 33 ]; do printf '%01024d' 0; i=$((i+1)); done; printf '\"}'; } > " SRC "/manifest.json");
+    pack("/tmp/test_bad.tar.gz");
+    rc = plugin_mgr_install_archive("/tmp/test_bad.tar.gz", NULL, err, sizeof(err));
+    if (rc != -1 || !strstr(err, "larger than 32 KB")) {
+        fprintf(stderr, "large manifest: rc=%d err=%s\n", rc, err);
+        assert(0);
+    }
     assert(access(ROOT "/plugins/ok", F_OK) != 0);
     unlink("/tmp/test_bad.tar.gz");
-    printf("[+] Bad manifests refused (id, version, entrypoint, config_fields, command range, irKeyCode, irWhen, requires_libs).\n");
+    printf("[+] Bad manifests refused (id, version, entrypoint, config_fields, command range, irKeyCode, irWhen, requires_libs, needs).\n");
 
     /* A command with an infrared alternative (irKeyCode, irWhen) is accepted */
     make_src("iralt", "1", "exec sleep 300");
@@ -232,6 +287,21 @@ int main(void) {
     unlink("/tmp/test_iralt.tar.gz");
     printf("[+] default_commands with irKeyCode and irWhen: installed.\n");
 
+    /* Valid optional_commands with range, irKeyCode and irWhen are accepted */
+    make_src("optcmd", "1", "exec sleep 300");
+    write_file(SRC "/manifest.json",
+               "{\"id\": \"optcmd\", \"version\": \"1\", \"entrypoint\": \"bin/drv\", \"device_definition\": {"
+               "\"config_fields\": [{\"key\": \"hdmi_via_ir\", \"type\": \"boolean\"}], \"optional_commands\": ["
+               "{\"name\": \"Optical\", \"keyCode\": \"PLUGIN:optcmd:KEY_OPTICAL\", \"range\": [0, 10],"
+               " \"irKeyCode\": \"G:GoVideoO1 32 Bit:()(0xE0E07D82)():3\", \"irWhen\": \"hdmi_via_ir\"}]}}", 0);
+    pack("/tmp/test_optcmd.tar.gz");
+    rc = plugin_mgr_install_archive("/tmp/test_optcmd.tar.gz", NULL, err, sizeof(err));
+    if (rc != 0) fprintf(stderr, "optcmd install: rc=%d err=%s\n", rc, err);
+    assert(rc == 0);
+    plugin_mgr_uninstall("optcmd");
+    unlink("/tmp/test_optcmd.tar.gz");
+    printf("[+] optional_commands with range, irKeyCode and irWhen: installed.\n");
+
     /* A library the Hub has (HARMONY_PLUGIN_LIB_DIR) is accepted */
     sh("mkdir -p " ROOT "/lib && : > " ROOT "/lib/libok.so.0");
     make_src("libuser", "1", "exec sleep 300");
@@ -245,6 +315,116 @@ int main(void) {
     unlink("/tmp/test_libuser.tar.gz");
     sh("rm -rf " ROOT "/lib");
     printf("[+] requires_libs with a library the Hub has: installed.\n");
+
+    /* "needs": ["ipv6"]: the start writes the marker that lets modprobe.sh load IPv6 and loads it;
+     * the marker goes with the last plugin that needed it, unless someone else wrote it */
+    write_file(ROOT "/modprobe", "#!/bin/sh\necho \"$*\" >> " ROOT "/modprobe_calls\n", 1);
+    unlink(ROOT "/modprobe_calls");
+    unlink(HARMONY_IPV6_MARKER);
+    make_src("v6user", "1", "exec sleep 300");
+    write_file(SRC "/manifest.json",
+               "{\"id\": \"v6user\", \"version\": \"1\", \"entrypoint\": \"bin/drv\", \"needs\": [\"ipv6\"]}", 0);
+    pack("/tmp/test_v6user.tar.gz");
+    /* a Hub that cannot load IPv6 (stock or older firmware: no ipv6.ko in modules.dep) refuses
+     * the plugin at install, as for an unknown need, instead of starting it without IPv6 */
+    write_file(HARMONY_MODULES_DEP, "kernel/net/bridge/bridge.ko: kernel/net/802/stp.ko\nkernel/net/802/stp.ko:\n", 0);
+    rc = plugin_mgr_install_archive("/tmp/test_v6user.tar.gz", NULL, err, sizeof(err));
+    assert(rc == -1 && strstr(err, "does not provide"));
+    assert(access(ROOT "/plugins/v6user", F_OK) != 0 && access(HARMONY_IPV6_MARKER, F_OK) != 0);
+    unlink(HARMONY_MODULES_DEP);
+    rc = plugin_mgr_install_archive("/tmp/test_v6user.tar.gz", NULL, err, sizeof(err));
+    assert(rc == -1 && strstr(err, "does not provide"));
+    write_file(HARMONY_MODULES_DEP, "kernel/net/ipv6/ipv6.ko: kernel/lib/crypto/libsha1.ko\nkernel/lib/crypto/libsha1.ko:\n", 0);
+    /* a temporary marker a cut write left counts for nothing and is written over */
+    write_file(HARMONY_IPV6_MARKER ".tmp", "", 0);
+    rc = plugin_mgr_install_archive("/tmp/test_v6user.tar.gz", NULL, err, sizeof(err));
+    if (rc != 0) fprintf(stderr, "needs ipv6 install: rc=%d err=%s\n", rc, err);
+    assert(rc == 0);
+    assert(access(HARMONY_IPV6_MARKER, F_OK) == 0 && access(HARMONY_IPV6_MARKER ".tmp", F_OK) != 0);
+    {
+        /* the marker is complete (renamed into place), never an empty file */
+        size_t n = 0;
+        char *txt = read_file_text_alloc(HARMONY_IPV6_MARKER, 256, &n);
+        assert(txt && strcmp(txt, "a plugin needs IPv6 (plugin_mgr)\n") == 0);
+        free(txt);
+    }
+    {
+        size_t n = 0;
+        char *calls = read_file_text_alloc(ROOT "/modprobe_calls", 4096, &n);
+        assert(calls && strstr(calls, "-q ipv6"));
+        free(calls);
+    }
+    /* disabled: no enabled plugin needs it, the marker goes; enabled again: back */
+    assert(plugin_mgr_set_enabled("v6user", 0) == 0);
+    assert(access(HARMONY_IPV6_MARKER, F_OK) != 0);
+    assert(plugin_mgr_set_enabled("v6user", 1) == 0);
+    assert(access(HARMONY_IPV6_MARKER, F_OK) == 0);
+    /* an update that drops the need: the marker goes (no other plugin needs it); an update that
+     * adds it back writes it again */
+    make_src("v6user", "2", "exec sleep 300");
+    pack("/tmp/test_v6user2.tar.gz");
+    assert(plugin_mgr_install_archive("/tmp/test_v6user2.tar.gz", NULL, err, sizeof(err)) == 0);
+    assert(access(HARMONY_IPV6_MARKER, F_OK) != 0);
+    unlink("/tmp/test_v6user2.tar.gz");
+    assert(plugin_mgr_install_archive("/tmp/test_v6user.tar.gz", NULL, err, sizeof(err)) == 0);
+    assert(access(HARMONY_IPV6_MARKER, F_OK) == 0);
+    /* an update of a plugin that needs IPv6 keeps the marker */
+    assert(plugin_mgr_install_archive("/tmp/test_v6user.tar.gz", NULL, err, sizeof(err)) == 0);
+    assert(access(HARMONY_IPV6_MARKER, F_OK) == 0);
+    plugin_mgr_uninstall("v6user");
+    assert(access(HARMONY_IPV6_MARKER, F_OK) != 0);
+    /* a marker that cannot be written (here its temporary file is a folder): no empty marker is
+     * left, and the plugin starts all the same */
+    mkdir(HARMONY_IPV6_MARKER ".tmp", 0755);
+    assert(plugin_mgr_install_archive("/tmp/test_v6user.tar.gz", NULL, err, sizeof(err)) == 0);
+    assert(access(HARMONY_IPV6_MARKER, F_OK) != 0);
+    assert(installed_field("v6user", "pid") > 0);
+    rmdir(HARMONY_IPV6_MARKER ".tmp");
+    plugin_mgr_uninstall("v6user");
+    /* a plugin without the need does not touch IPv6 */
+    unlink(ROOT "/modprobe_calls");
+    make_src("v4user", "1", "exec sleep 300");
+    pack("/tmp/test_v6user.tar.gz");
+    assert(plugin_mgr_install_archive("/tmp/test_v6user.tar.gz", NULL, err, sizeof(err)) == 0);
+    assert(access(HARMONY_IPV6_MARKER, F_OK) != 0 && access(ROOT "/modprobe_calls", F_OK) != 0);
+    /* a marker written by hand stays when a plugin goes */
+    write_file(HARMONY_IPV6_MARKER, "", 0);
+    plugin_mgr_uninstall("v4user");
+    assert(access(HARMONY_IPV6_MARKER, F_OK) == 0);
+    unlink(HARMONY_IPV6_MARKER);
+    unlink("/tmp/test_v6user.tar.gz");
+    printf("[+] needs ipv6: marker and module at the start, marker gone with the last plugin (a hand-written one stays).\n");
+
+    /* A plugin's C-library ABI must match the Hub's (uClibc-ng 1.0.59 breaks the 1.0.24 ABI).
+     * The host build is platform "v4" (no __UCLIBC_USE_TIME64__). */
+    make_src("abimismatch", "1", "exec sleep 300");
+    write_file(SRC "/manifest.json",
+               "{\"id\": \"abimismatch\", \"version\": \"1\", \"entrypoint\": \"bin/drv\", \"platform\": \"v4-time64\"}", 0);
+    pack("/tmp/test_abi.tar.gz");
+    rc = plugin_mgr_install_archive("/tmp/test_abi.tar.gz", NULL, err, sizeof(err));
+    assert(rc == -1 && strstr(err, "platform"));
+    assert(access(ROOT "/plugins/abimismatch", F_OK) != 0);
+    make_src("abimatch", "1", "exec sleep 300");  /* no platform field: v4 */
+    pack("/tmp/test_abi.tar.gz");
+    rc = plugin_mgr_install_archive("/tmp/test_abi.tar.gz", NULL, err, sizeof(err));
+    if (rc != 0) fprintf(stderr, "platform match install: rc=%d err=%s\n", rc, err);
+    assert(rc == 0);
+    /* installed, then its manifest changed on disk (a plugin of the other platform left over
+     * from before an OTA): it is not started */
+    plugin_mgr_stop("abimatch");
+    write_file(ROOT "/plugins/abimatch/manifest.json",
+               "{\"id\": \"abimatch\", \"version\": \"1\", \"entrypoint\": \"bin/drv\", \"platform\": \"v4-time64\"}", 0);
+    assert(plugin_mgr_start("abimatch") != 0);
+    plugin_mgr_uninstall("abimatch");
+    make_src("abiany", "1", "exec sleep 300");  /* a shell-only plugin: every platform */
+    write_file(SRC "/manifest.json",
+               "{\"id\": \"abiany\", \"version\": \"1\", \"entrypoint\": \"bin/drv\", \"platform\": \"any\"}", 0);
+    pack("/tmp/test_abi.tar.gz");
+    rc = plugin_mgr_install_archive("/tmp/test_abi.tar.gz", NULL, err, sizeof(err));
+    assert(rc == 0);
+    plugin_mgr_uninstall("abiany");
+    unlink("/tmp/test_abi.tar.gz");
+    printf("[+] Plugin platform gate: other platform refused at install and start, matching one installed.\n");
 
     /* 3. Archives that write outside the unpack directory, or link, are refused before the
      * unpack. Python writes the entries: tar drops '../' when it packs. A hard link is
@@ -303,6 +483,7 @@ int main(void) {
         assert(plugin_mgr_device_plugin_id(d, id, sizeof(id)) == 0);
         cJSON_Delete(d);
         assert(plugin_mgr_is_safe_id("android-tv") && !plugin_mgr_is_safe_id("../x") && !plugin_mgr_is_safe_id(""));
+        assert(plugin_mgr_id_reserved("ha") == 1 && plugin_mgr_id_reserved("hub") == 1 && plugin_mgr_id_reserved("kodi") == 0);
     }
     printf("[+] Device binding by plugin field / plugin:<id> type only, safe ids only.\n");
 
@@ -797,7 +978,7 @@ int main(void) {
     printf("[+] Uninstall removes plugin, data and log; unknown id refused.\n");
 
     /* 19. Dev install from raw files over HTTP; pull installs it again from the same URL */
-    sh("rm -rf /tmp/test_dev_src && mkdir -p /tmp/test_dev_src/bin /tmp/test_dev_src/sub");
+    sh("rm -rf /tmp/test_dev_src && mkdir -p /tmp/test_dev_src/bin /tmp/test_dev_src/sub /tmp/test_dev_src/big");
     write_file("/tmp/test_dev_src/manifest.json",
                "{\"id\": \"test-dev-plug\", \"name\": \"Dev Test Plugin\", \"version\": \"2.0.0\","
                " \"entrypoint\": \"bin/drv\", \"files\": [\"manifest.json\", \"bin/drv\", \"sub/helper.sh\"]}\n", 0);
@@ -805,6 +986,19 @@ int main(void) {
     write_file("/tmp/test_dev_src/sub/helper.sh", "#!/bin/sh\necho helper\n", 1);
     sh("python3 -m http.server 9988 --directory /tmp/test_dev_src >/dev/null 2>&1 & echo $! > /tmp/test_http_pid");
     assert(wait_port(9988));
+    /* a manifest over 32 KB (the download allows more) is named as such */
+    sh("{ printf '{\"id\": \"big\", \"version\": \"1\", \"entrypoint\": \"bin/drv\", \"pad\": \"'; "
+       "i=0; while [ $i -lt 33 ]; do printf '%01024d' 0; i=$((i+1)); done; printf '\"}'; } > /tmp/test_dev_src/big/manifest.json");
+    rc = plugin_mgr_install_dev_raw("http://127.0.0.1:9988/big/manifest.json", err, sizeof(err));
+    if (rc != -1 || !strstr(err, "larger than 32 KB")) fprintf(stderr, "dev large manifest: rc=%d err=%s\n", rc, err);
+    assert(rc == -1 && strstr(err, "larger than 32 KB"));
+    /* the id ha is reserved on the dev install path too */
+    sh("mkdir -p /tmp/test_dev_src/ha/bin && printf '#!/bin/sh\\nexec sleep 300\\n' > /tmp/test_dev_src/ha/bin/drv && "
+       "printf '{\"id\": \"ha\", \"version\": \"1\", \"entrypoint\": \"bin/drv\", \"files\": [\"manifest.json\", \"bin/drv\"]}' "
+       "> /tmp/test_dev_src/ha/manifest.json");
+    rc = plugin_mgr_install_dev_raw("http://127.0.0.1:9988/ha/manifest.json", err, sizeof(err));
+    if (rc != -1 || !strstr(err, "reserved")) fprintf(stderr, "dev ha: rc=%d err=%s\n", rc, err);
+    assert(rc == -1 && strstr(err, "reserved") && access(ROOT "/plugins/ha", F_OK) != 0);
     rc = plugin_mgr_install_dev_raw("http://127.0.0.1:9988/manifest.json", err, sizeof(err));
     int rc_pull = plugin_mgr_pull("test-dev-plug", err, sizeof(err));
     sh("kill -9 $(cat /tmp/test_http_pid 2>/dev/null) 2>/dev/null; rm -f /tmp/test_http_pid");
@@ -897,6 +1091,80 @@ int main(void) {
     assert(pid_gone((pid_t)last_pid));
     assert(plugin_mgr_uninstall("test-roku") == 0);
     printf("[+] URL install SHA-256 checked, download failure reported, shutdown stops plugins.\n");
+
+    /* 21. A plugin with the reserved id ha installed by an older firmware is never started: not
+     * by a start, a restart, the init nor the watchdog (docs/API.md 13.4) */
+    {
+        cJSON *l = plugin_mgr_get_installed_json();
+        assert(cJSON_GetArraySize(l) == 0); /* nothing else for the init and the watchdog to start */
+        cJSON_Delete(l);
+        make_src("ha", "1", "touch /tmp/test_ha_ran\nexec sleep 300");
+        sh("mkdir -p " ROOT "/plugins && cp -a " SRC " " ROOT "/plugins/ha");
+        unlink("/tmp/test_ha_ran");
+        assert(plugin_mgr_start("ha") == -1);
+        assert(plugin_mgr_restart("ha") != 0);
+        plugin_mgr_init();
+        plugin_mgr_watchdog_tick();
+        usleep(300000);
+        assert(!plugin_mgr_is_running("ha") && access("/tmp/test_ha_ran", F_OK) != 0);
+        assert(plugin_mgr_uninstall("ha") == 0 && access(ROOT "/plugins/ha", F_OK) != 0);
+    }
+    printf("[+] The reserved id ha: refused at install (archive, dev), never started when already there.\n");
+
+    /* 22. Official repository.json Ed25519 signature verification (roadmap 1.3) */
+    {
+        unsigned char pk[32] = { OTA_EXTRA_PUBKEY };
+        unsigned char sk[64];
+        for (int i = 0; i < 32; i++) sk[i] = (unsigned char)(i + 1);
+        memcpy(sk + 32, pk, 32);
+
+        const char *repo = "{\"repo_name\":\"Official\",\"plugins\":[]}";
+        size_t rlen = strlen(repo);
+        unsigned char sm[256];
+        unsigned long long smlen = 0;
+        crypto_sign(sm, &smlen, (const unsigned char *)repo, rlen, sk);
+
+        char sig_hex[130];
+        for (int i = 0; i < 64; i++) snprintf(sig_hex + 2 * i, 3, "%02x", sm[i]);
+        sig_hex[128] = '\n';
+        sig_hex[129] = '\0';
+
+        assert(plugin_mgr_verify_repo_sig(repo, rlen, sig_hex, strlen(sig_hex)) == 1);
+        assert(plugin_mgr_verify_repo_sig(repo, rlen, (const char *)sm, 64) == 1);
+
+        const char *tampered = "{\"repo_name\":\"Evil\",\"plugins\":[]}";
+        assert(plugin_mgr_verify_repo_sig(tampered, strlen(tampered), sig_hex, strlen(sig_hex)) == 0);
+        assert(plugin_mgr_verify_repo_sig(repo, rlen, "deadbeef", 8) == 0);
+        assert(plugin_mgr_verify_repo_sig(repo, rlen, NULL, 0) == 0);
+    }
+    printf("[+] Official repository.json Ed25519 signature verification passed.\n");
+
+    /* 23. The marketplace with the official repository (HARMONY_DEFAULT_REPO_URL of this build) and
+     * a community one: verified entries are only replaced by verified ones */
+    sh("rm -rf /tmp/test_offi_srv && mkdir -p /tmp/test_offi_srv");
+    write_file("/tmp/test_offi_srv/community.json", "{\"plugins\": [{\"id\": \"comm\", \"version\": \"1\", \"verified\": true}]}", 0);
+    write_file(ROOT "/config/repositories.json",
+               "[\"" HARMONY_DEFAULT_REPO_URL "\", \"http://127.0.0.1:9988/community.json\"]\n", 0);
+    unlink(RUN "/marketplace_cache.json");
+    sh("python3 -m http.server 9988 --directory /tmp/test_offi_srv >/dev/null 2>&1 & echo $! > /tmp/test_http_pid");
+    int market_ok = wait_port(9988);
+    put_official("1", 0); /* missing signature: official catalog refused */
+    market_ok = market_ok && !market_has("offi", "1", 0) && !market_has("offi", "1", 1) && market_has("comm", "1", 0);
+    put_official("2", 1);
+    market_ok = market_ok && market_has("offi", "2", 1);
+    put_official("3", 0); /* new catalog, signature of the old one */
+    market_ok = market_ok && market_has("offi", "2", 1) && market_has("comm", "1", 0);
+    unlink("/tmp/test_offi_srv/repository.json.sig"); /* the signature cannot be downloaded */
+    market_ok = market_ok && market_has("offi", "2", 1) && market_has("offi", "2", 1);
+    unlink("/tmp/test_offi_srv/repository.json"); /* nor the catalog, the community one can */
+    market_ok = market_ok && market_has("offi", "2", 1) && market_has("comm", "1", 0);
+    put_official("4", 1);
+    market_ok = market_ok && market_has("offi", "4", 1);
+    sh("kill -9 $(cat /tmp/test_http_pid 2>/dev/null) 2>/dev/null; rm -f /tmp/test_http_pid; rm -rf /tmp/test_offi_srv");
+    assert(market_ok);
+    write_file(ROOT "/config/repositories.json", "[]\n", 0);
+    unlink(RUN "/marketplace_cache.json");
+    printf("[+] Marketplace: verified official entries stay when the signature is wrong or missing.\n");
 
     sh("rm -rf " SRC " /tmp/test_mock_plug.tar.gz /tmp/test_dev_src /tmp/test_plug_env /tmp/test_plug_child");
 

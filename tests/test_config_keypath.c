@@ -33,6 +33,7 @@ orch_state_t orch_get_state(void) { return ORCH_STATE_RUNNING; }
 const char *orch_get_current_activity(void) { return "1"; }
 void hub_events_emit(hub_event_type_t type, cJSON *payload) { (void)type; cJSON_Delete(payload); }
 void state_watch_notify_config_changed(const char *what) { (void)what; }
+int device_state_report(const cJSON *obj, int sender, cJSON **answer) { (void)obj; (void)sender; if (answer) *answer = NULL; return 200; }
 int ir_encode_pronto(const char *pronto, uint8_t repeats, uint32_t gap, uint8_t **out_bin, size_t *out_len) {
     (void)pronto; (void)repeats; (void)gap;
     *out_bin = (uint8_t *)malloc(16);
@@ -83,10 +84,15 @@ int ir_i2s_blast_blob(const uint8_t *blob, size_t len, uint8_t port_mask) {
     s_blasts++;
     return 0;
 }
-/* The held-key IR player change adds these two to the transmitter; unused here */
-int ir_i2s_blast_blob_part(const uint8_t *blob, size_t blob_len, int part, uint8_t port_mask);
+/* The held-key IR player change adds these to the transmitter; unused here */
+#include "ir_i2s.h"
 int ir_i2s_blast_blob_part(const uint8_t *blob, size_t blob_len, int part, uint8_t port_mask) { (void)blob; (void)blob_len; (void)part; (void)port_mask; return -1; }
-void ir_i2s_tx_hold(int on);
+int ir_i2s_part_encode(const uint8_t *blob, size_t blob_len, int part, ir_i2s_part_t **out) { (void)blob; (void)blob_len; (void)part; if (out) *out = NULL; return -1; }
+void ir_i2s_part_free(ir_i2s_part_t *p) { (void)p; }
+int ir_i2s_tx_begin(ir_i2s_tx_t **out, uint8_t port_mask) { (void)port_mask; if (out) *out = NULL; return -1; }
+int ir_i2s_tx_queue(ir_i2s_tx_t *tx, const ir_i2s_part_t *p) { (void)tx; (void)p; return -1; }
+int ir_i2s_tx_drain(ir_i2s_tx_t *tx) { (void)tx; return 0; }
+void ir_i2s_tx_end(ir_i2s_tx_t *tx) { (void)tx; }
 void ir_i2s_tx_hold(int on) { (void)on; }
 void ir_free_encoded(uint8_t *bin) { free(bin); }
 

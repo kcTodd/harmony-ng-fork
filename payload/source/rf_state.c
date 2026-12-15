@@ -4,6 +4,8 @@
 #include "cJSON.h"
 #include "atomic_file.h"
 #include "rf_slot_table.h"
+#include "ota_source.h"
+#include "harmony_version.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,6 +37,7 @@ int g_log_level = LOG_LEVEL_INFO; /* hub_log.h LOG_LVL_DEFAULT */
 int g_debug_logging = 0;
 
 remote_battery_t g_remote_batteries[MAX_PAIRED_REMOTES];
+int g_slot_key_ack[MAX_PAIRED_REMOTES];
 
 const char *g_rf_battery_cache_dir = "/tmp";
 /* Where remote_slot<N>_version.json lives (a test points it elsewhere) */
@@ -187,6 +190,8 @@ void rf_slot_forget(uint8_t slot) {
     paired_remote_t *p = &g_paired_remotes[i];
     p->active = false;
     p->heard = false;
+    p->link_lost = false;
+    p->last_seen_ms = 0;
     memset(p->rf_addr, 0, sizeof(p->rf_addr));
     p->name[0] = '\0';
     p->equad_id = 0;
@@ -195,6 +200,8 @@ void rf_slot_forget(uint8_t slot) {
     snprintf(v->sw_version, sizeof(v->sw_version), "%s", "unknown");
     v->config_version = 0;
     v->caps = 0;
+    v->libc = RF_LIBC_NONE;
+    v->shared_refused = 0;
     v->last_report_ms = 0;
     v->remote_id[0] = '\0';
     v->skin = 0;
@@ -204,6 +211,18 @@ void rf_slot_forget(uint8_t slot) {
     battery_cache_path(slot, path, sizeof(path));
     unlink(path);
     rf_state_save_version_file(slot);
+}
+
+void rf_slot_release(uint8_t slot) {
+    if (slot < 1 || slot > MAX_PAIRED_REMOTES) return;
+    rf_slot_forget(slot);
+    /* a push waiting for this remote has no remote left to go to */
+    if (rf_sync_pending_slot(NULL, 0) == slot) {
+        unlink("/data/harmony/rf_sync_pending.flag");
+        unlink("/data/harmony/rf_sync_pending_details.json");
+    }
+    if (slot == 1) memset(g_paired_addr, 0, sizeof(g_paired_addr)); /* slot 1's address */
+    if (!rf_any_slot_active()) g_has_paired_device = false;
 }
 
 int rf_battery_fix_times(void) {
@@ -239,6 +258,7 @@ static uint8_t s_slot_of_pipe[MAX_PAIRED_REMOTES + 1]; /* [pipe] = slot */
 static pthread_mutex_t s_slot_map_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t s_pair_target;            /* 0: no chosen slot */
 static uint64_t s_pair_target_until_ms;  /* the chosen slot is dropped after this */
+static bool s_pair_success_seen;         /* the CC2544 reported this pairing already */
 
 /* s_slot_map_lock held */
 static void slot_map_set_locked(const uint8_t *pipes) {
@@ -286,6 +306,34 @@ void rf_slot_map_load(void) {
     pthread_mutex_unlock(&s_slot_map_lock);
     for (int s = 1; s <= MAX_PAIRED_REMOTES; s++)
         if (pipes[s - 1] != s) printf("[*] Slot %d is CC2544 pipe %d\n", s, pipes[s - 1]);
+}
+
+bool rf_image_runs_on(const char *platform, uint16_t caps) {
+    return strcmp(platform, "v4-time64") != 0 || (caps & RF_CAP_TIME64_KERNEL);
+}
+
+const char *g_rf_image_platform = HARMONY_OTA_PLATFORM;
+
+bool rf_remote_can_run_image(uint8_t slot) {
+    if (slot < 1 || slot > MAX_PAIRED_REMOTES) return false;
+    return rf_image_runs_on(g_rf_image_platform, g_remote_versions[slot - 1].caps);
+}
+
+uint8_t g_rf_image_libc = HARMONY_REMOTE_LIBC_ID;
+
+bool rf_shared_image_runs_on(const char *platform, uint8_t image_libc, uint16_t caps, uint8_t libc) {
+    return strcmp(platform, "v4-time64") == 0 && (caps & RF_CAP_TIME64_KERNEL) && image_libc != RF_LIBC_NONE &&
+           libc == image_libc;
+}
+
+bool rf_remote_takes_shared_image(uint8_t slot) {
+    if (slot < 1 || slot > MAX_PAIRED_REMOTES) return false;
+    const remote_version_t *v = &g_remote_versions[slot - 1];
+    return !v->shared_refused && rf_shared_image_runs_on(g_rf_image_platform, g_rf_image_libc, v->caps, v->libc);
+}
+
+void rf_state_note_shared_refused(uint8_t slot, bool refused) {
+    if (slot >= 1 && slot <= MAX_PAIRED_REMOTES) g_remote_versions[slot - 1].shared_refused = refused;
 }
 
 /* A slot holds nothing worth a file: what rf_slot_forget() leaves */
@@ -387,19 +435,36 @@ int rf_slot_map_follow_file(void) {
 /* [pipe]: the last pipe-table reply showed a remote; and the same when the window opened */
 static bool s_pipe_has_remote[MAX_PAIRED_REMOTES + 1];
 static bool s_pipe_had_remote[MAX_PAIRED_REMOTES + 1];
+static uint64_t s_pair_window_until_ms; /* 0: no pairing window since the start */
+static uint8_t s_new_pipe; /* the pipe the last pairing filled; 0: not known */
 
 void rf_slot_map_note_table(uint8_t pipe, bool has_remote) {
     if (pipe < 1 || pipe > MAX_PAIRED_REMOTES) return;
     pthread_mutex_lock(&s_slot_map_lock);
     s_pipe_has_remote[pipe] = has_remote;
+    if (!has_remote) {
+        if (s_new_pipe == pipe) s_new_pipe = 0;
+    } else if (!s_pipe_had_remote[pipe] && get_monotonic_ms() < s_pair_window_until_ms) {
+        s_new_pipe = pipe;
+    }
     pthread_mutex_unlock(&s_slot_map_lock);
+}
+
+bool rf_slot_map_is_new_pipe(uint8_t pipe) {
+    pthread_mutex_lock(&s_slot_map_lock);
+    bool is_new = pipe != 0 && pipe == s_new_pipe;
+    pthread_mutex_unlock(&s_slot_map_lock);
+    return is_new;
 }
 
 void rf_slot_map_set_pair_target(uint8_t slot, bool new_window) {
     pthread_mutex_lock(&s_slot_map_lock);
     s_pair_target = (slot >= 1 && slot <= MAX_PAIRED_REMOTES) ? slot : 0;
     s_pair_target_until_ms = get_monotonic_ms() + 45000; /* the 30 s window and the table reply */
+    s_pair_success_seen = false;
     if (new_window) {
+        s_pair_window_until_ms = s_pair_target_until_ms;
+        s_new_pipe = 0;
         /* a pipe whose slot holds a remote counts too: the choice must not depend on a complete
          * table read (a missed reply made an existing remote look new) */
         slot_map_ensure_locked();
@@ -414,7 +479,18 @@ void rf_slot_map_note_pair_success(void) {
     if (s_pair_target) {
         s_pair_target_until_ms = get_monotonic_ms() + 15000;
     }
+    s_pair_window_until_ms = get_monotonic_ms() + 15000;
+    s_pair_success_seen = true;
     pthread_mutex_unlock(&s_slot_map_lock);
+}
+
+bool rf_slot_map_awaits_pair_success(void) {
+    pthread_mutex_lock(&s_slot_map_lock);
+    if (s_pair_target && get_monotonic_ms() > s_pair_target_until_ms)
+        s_pair_target = 0;
+    bool awaits = (s_pair_target != 0) && !s_pair_success_seen;
+    pthread_mutex_unlock(&s_slot_map_lock);
+    return awaits;
 }
 
 uint8_t rf_slot_map_claim_pipe(uint8_t pipe, bool from_pipe_table) {
@@ -511,14 +587,27 @@ int rf_sync_pending_slot(char *diff, size_t diff_len) {
     return slot;
 }
 
+bool is_smart_keyboard_slot(uint8_t slot) {
+    if (slot < 1 || slot > MAX_PAIRED_REMOTES) return false;
+    is_companion_slot(slot);
+    const paired_remote_t *r = &g_paired_remotes[slot - 1];
+    return r->model == REMOTE_MODEL_SMART_KEYBOARD || r->equad_id == RF_EQUAD_SMART_KEYBOARD;
+}
+
 bool is_companion_slot(uint8_t slot) {
     if (slot < 1 || slot > MAX_PAIRED_REMOTES) return false;
     int idx = slot - 1;
     paired_remote_t *r = &g_paired_remotes[idx];
-    if (r->model == REMOTE_MODEL_COMPANION || r->model == REMOTE_MODEL_SMART_CONTROL) return true;
-    if (r->model == REMOTE_MODEL_JUNIPER || r->equad_id == RF_EQUAD_JUNIPER) return false;
+    if (r->model == REMOTE_MODEL_COMPANION || r->model == REMOTE_MODEL_SMART_CONTROL ||
+        r->model == REMOTE_MODEL_SMART_KEYBOARD) return true;
+    if (r->model == REMOTE_MODEL_JUNIPER || r->equad_id == RF_EQUAD_JUNIPER ||
+        r->model == REMOTE_MODEL_USB_DONGLE || r->equad_id == RF_EQUAD_USB_DONGLE) return false;
     if (r->equad_id == RF_EQUAD_SMART_CONTROL) {
         r->model = REMOTE_MODEL_SMART_CONTROL;
+        return true;
+    }
+    if (r->equad_id == RF_EQUAD_SMART_KEYBOARD) {
+        r->model = REMOTE_MODEL_SMART_KEYBOARD;
         return true;
     }
     if (r->equad_id == RF_EQUAD_SPRITE_A || r->equad_id == RF_EQUAD_SPRITE_B) {
@@ -528,6 +617,11 @@ bool is_companion_slot(uint8_t slot) {
     /* The CC2544 slot name, only while the EquadID is not known (a Juniper remote can carry
      * "Home" in its name: Harmony Ultimate Home) */
     if (r->equad_id == 0) {
+        if (strstr(r->name, "k400") != NULL || strstr(r->name, "K400") != NULL ||
+            strstr(r->name, "Keyboard") != NULL) {
+            r->model = REMOTE_MODEL_SMART_KEYBOARD;
+            return true;
+        }
         if (strstr(r->name, "20+") != NULL || strstr(r->name, "Smart") != NULL) {
             r->model = REMOTE_MODEL_SMART_CONTROL;
             return true;
@@ -543,8 +637,10 @@ bool is_companion_slot(uint8_t slot) {
 const char *get_remote_model_name(remote_model_t model) {
     switch (model) {
         case REMOTE_MODEL_SMART_CONTROL: return "smart_control";
+        case REMOTE_MODEL_SMART_KEYBOARD: return "smart_keyboard";
         case REMOTE_MODEL_COMPANION: return "companion";
         case REMOTE_MODEL_JUNIPER: return "juniper";
+        case REMOTE_MODEL_USB_DONGLE: return "usb_dongle";
         default: return "unknown";
     }
 }
@@ -553,8 +649,10 @@ const char *get_remote_model_name(remote_model_t model) {
 static remote_model_t family_of(remote_model_t family, uint16_t equad_id) {
     if (equad_id == RF_EQUAD_JUNIPER) return REMOTE_MODEL_JUNIPER;
     if (equad_id == RF_EQUAD_SMART_CONTROL) return REMOTE_MODEL_SMART_CONTROL;
+    if (equad_id == RF_EQUAD_SMART_KEYBOARD) return REMOTE_MODEL_SMART_KEYBOARD;
     if (equad_id == RF_EQUAD_SPRITE_A || equad_id == RF_EQUAD_SPRITE_B) return REMOTE_MODEL_COMPANION;
-    if (equad_id != 0) return REMOTE_MODEL_UNKNOWN; /* 0x4024, 0x880E or anything else */
+    if (equad_id == RF_EQUAD_USB_DONGLE) return REMOTE_MODEL_USB_DONGLE;
+    if (equad_id != 0) return REMOTE_MODEL_UNKNOWN;
     return family;
 }
 
@@ -571,12 +669,15 @@ static const juniper_product_t k_juniper[] = {
     { RF_SKIN_ULTIMATE_HOME_B, "ultimate_home", "Harmony Ultimate Home" },
     { RF_SKIN_ELITE,           "elite",         "Harmony Elite" },
     { RF_SKIN_950,             "950",           "Harmony 950" },
+    { RF_SKIN_PRO_2400,        "pro_2400",      "Harmony Pro 2400 Remote" },
 };
 
 const char *rf_model_id_for(remote_model_t family, uint16_t equad_id, uint8_t skin) {
     switch (family_of(family, equad_id)) {
         case REMOTE_MODEL_SMART_CONTROL: return "smart_control";
+        case REMOTE_MODEL_SMART_KEYBOARD: return "smart_keyboard";
         case REMOTE_MODEL_COMPANION: return "companion";
+        case REMOTE_MODEL_USB_DONGLE: return "usb_dongle";
         case REMOTE_MODEL_JUNIPER:
             if (skin == 0) return "unknown"; /* never guess: unknown until the remote reports it */
             for (size_t i = 0; i < sizeof(k_juniper) / sizeof(k_juniper[0]); i++) {
@@ -590,7 +691,9 @@ const char *rf_model_id_for(remote_model_t family, uint16_t equad_id, uint8_t sk
 const char *rf_model_name_for(remote_model_t family, uint16_t equad_id, uint8_t skin) {
     switch (family_of(family, equad_id)) {
         case REMOTE_MODEL_SMART_CONTROL: return "Harmony Smart Control";
+        case REMOTE_MODEL_SMART_KEYBOARD: return "Harmony Smart Keyboard";
         case REMOTE_MODEL_COMPANION: return "Harmony Companion";
+        case REMOTE_MODEL_USB_DONGLE: return "Harmony USB Dongle";
         case REMOTE_MODEL_JUNIPER:
             if (skin == 0) return NULL;
             for (size_t i = 0; i < sizeof(k_juniper) / sizeof(k_juniper[0]); i++) {
@@ -646,8 +749,8 @@ void rf_key_note_restart_hint(uint8_t slot) {
     s_key_track[slot - 1].restart_hint = true;
 }
 
-void rf_key_note_event(uint8_t slot, uint8_t counter, uint16_t key_code, uint8_t state, const char *name) {
-    if (slot < 1 || slot > MAX_PAIRED_REMOTES || counter == 0) return;
+int rf_key_note_event_dedup(uint8_t slot, uint8_t counter, uint16_t key_code, uint8_t state, const char *name) {
+    if (slot < 1 || slot > MAX_PAIRED_REMOTES || counter == 0) return 0;
     remote_link_stats_t *ls = &g_remote_link[slot - 1];
     const char *action = (state == 0x01) ? "press" : ((state == 0x02) ? "hold" : "release");
     if (!name) name = "";
@@ -663,7 +766,7 @@ void rf_key_note_event(uint8_t slot, uint8_t counter, uint16_t key_code, uint8_t
         if (counter == last && !(hint && counter == 1)) {
             /* The same number again is the same frame twice, not 254 lost ones */
             printf("[!] RF key event received twice: slot %u, #%u (%s %s)\n", slot, counter, action, name);
-            return;
+            return 1;
         }
         if (hint && counter - 1u <= gap) {
             /* A restarted remote counts from 1 again: frames 1..counter-1 are the missing ones
@@ -694,6 +797,11 @@ void rf_key_note_event(uint8_t slot, uint8_t counter, uint16_t key_code, uint8_t
     s_key_track[slot - 1].last = counter;
     s_key_track[slot - 1].restart_hint = false;
     s_key_track[slot - 1].down_code = down;
+    return 0;
+}
+
+void rf_key_note_event(uint8_t slot, uint8_t counter, uint16_t key_code, uint8_t state, const char *name) {
+    (void)rf_key_note_event_dedup(slot, counter, key_code, state, name);
 }
 
 int rf_slot_apply_unit_id(uint8_t slot, const uint8_t *payload) {
@@ -894,6 +1002,13 @@ const char *rf_state_remote_version_full(int slot) {
     if (slot < 1 || slot > MAX_PAIRED_REMOTES) return "unknown";
     remote_version_t *v = &g_remote_versions[slot - 1];
     return v->ota_sent[0] && same_base(v->ota_sent, v->sw_version) ? v->ota_sent : v->sw_version;
+}
+
+bool rf_remote_needs_usb_update(uint8_t slot) {
+    if (slot < 1 || slot > MAX_PAIRED_REMOTES) return false;
+    const char *rv = rf_state_remote_version_full(slot);
+    if (!rv || rv[0] < '0' || rv[0] > '9') return false; /* "unknown" */
+    return harmony_version_compare(rv, RF_REMOTE_OTA_MIN_VERSION) < 0;
 }
 
 /* rf_sync.c has the real one (it reads the Hub's remote image version). This one is for tests

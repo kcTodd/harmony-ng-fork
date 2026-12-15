@@ -34,9 +34,10 @@ from unittest import mock
 REPO_DIR = pathlib.Path(__file__).resolve().parent.parent
 HUB_SCRIPT = REPO_DIR / "payload" / "scripts" / "factory_reset.sh"
 REMOTE_SCRIPT = REPO_DIR / "remote" / "factory_reset.sh"
-TOP = "tmp|data|etc|cache|usr|opt|mnt|root|home|bin|sbin|lib|proc|sys"
-# absolute paths left as they are: output redirection and text written into a file
-ALLOWED = ("/dev/null", "/var/run/wpa_supplicant", "/dev/mspfw", "/dev/clearpad")
+TOP = "tmp|data|etc|cache|usr|opt|mnt|root|home|bin|sbin|lib|proc|sys|kernel6"
+# absolute paths left as they are: output redirection and text written into a file; the remote's
+# "kernel" UBI volume is written only on the 6.18 system, which needs a stock kernel copy first
+ALLOWED = ("/dev/null", "/var/run/wpa_supplicant", "/dev/mspfw", "/dev/clearpad", "/dev/${v##*/}")
 PATH_RE = re.compile(r"(?<![\w./$!-])/(" + TOP + r")(?=[/\s\"';.,)]|$)", re.M)
 
 
@@ -54,8 +55,11 @@ class Sandbox:
             f = stub / cmd
             f.write_text(f"#!/bin/sh\necho \"{cmd} $*\" >> '{self.calls}'\nexit 0\n")
             f.chmod(0o755)
+        default_uname_r = "2.6.37-ge384483" if script == REMOTE_SCRIPT else "2.6.31"
         uname_stub = stub / "uname"
-        uname_stub.write_text('#!/bin/sh\ncase "$1" in -r) echo "${FAKE_UNAME_R:-2.6.31}" ;; *) echo Linux ;; esac\n')
+        uname_stub.write_text(
+            f'#!/bin/sh\ncase "$1" in -r) echo "${{FAKE_UNAME_R:-{default_uname_r}}}" ;; *) echo Linux ;; esac\n'
+        )
         uname_stub.chmod(0o755)
         self.stock = self.base / "stock"  # the stock file system, as the mount stub shows it
         mount = stub / "mount"
@@ -315,7 +319,7 @@ class HubScript(unittest.TestCase):
 
 REMOTE_SECRETS = [
     "data/remote_settings.conf", "data/remote_rf_config.json", "data/remote_activity_usage.conf",
-    "data/remote_ui.bak", "data/remote_flightlog.txt", "data/remote_ui.conf", "data/elite_rf_config.json",
+    "data/remote_ui.bak", "data/remote_ui.static", "data/remote_flightlog.txt", "data/remote_ui.conf", "data/elite_rf_config.json",
     "data/crash.log", "data/harmony_crash.log", "data/last_kmsg.log", "data/flightlog_on",
     "data/debug_logging.conf", "data/rcS.local", "data/bin/dropbear", "data/dropbearmulti",
     "etc/dropbear/authorized_keys", "etc/dropbear/dropbear_rsa_host_key", "root/.ssh/authorized_keys",
@@ -348,6 +352,15 @@ class RemoteScript(unittest.TestCase):
         res = self.s.run("--confirm")
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("reboot -f", self.s.call_log())
+
+    def test_kernel6_without_a_stock_kernel_copy_changes_nothing(self):
+        self.s.env["FAKE_UNAME_R"] = "6.18.65-harmony"
+        res = self.s.run("--confirm")
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("nothing changed", res.stdout)
+        for rel in REMOTE_SECRETS:
+            self.assertTrue((self.s.root / rel).exists(), f"{rel} was removed")
+        self.assertEqual(self.s.call_log(), [])
 
 
 TOOL_HELP = subprocess.run([sys.executable, str(REPO_DIR / "tools" / "factory_reset.py"), "--help"],
@@ -389,7 +402,7 @@ class WebUiText(unittest.TestCase):
         self.assertNotIn("remain safely stored", modal)
         keys = re.findall(r'data-i18n="([^"]+)"', modal)
         self.assertIn("revert_factory_warn_2", keys)
-        for lang in ("en", "de", "fr", "nl", "es", "it"):
+        for lang in ("en", "de", "fr", "nl", "es", "it", "nb", "nn"):
             text = (REPO_DIR / "android-app" / "src" / "i18n" / f"{lang}.js").read_text()
             for key in keys:
                 self.assertRegex(text, rf'\n    "{key}": "', f"{key} missing in {lang}")

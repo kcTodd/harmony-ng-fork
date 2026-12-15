@@ -10,7 +10,7 @@
 # Bluetooth and init.sh (network_manager.sh, hub_daemon, hub_rf, hub_btstack, SSH). Without
 # Harmony-NG installed it brings up Wi-Fi, USB network and SSH itself.
 #
-# /cache/kernel6/serial-console  present: keep the serial console, no Bluetooth (shared UART)
+# /cache/kernel6/serial-console  present: keep the serial console, no Bluetooth or RF (shared UART / GPIO 15)
 # harmony.serial=1 on the kernel command line: the same for this boot only, from U-Boot without
 #                                writing flash ("setenv bootargs console=ttyATH0,115200
 #                                harmony.serial=1" then "bootm 0x9f010000")
@@ -79,6 +79,64 @@ if [ $ROOTFS = 1 ]; then
     # a copy of the next root file system that an update staged and never used (power cut or
     # kill -9 during the update, update.sh kernel6_fetch): up to 4 MB of flash
     rm -f /cache/kernel6/rootfs.sqfs.new
+    # Hub programs an update staged for a crossing to another platform (update.sh platform_guard,
+    # v4 -> v4-time64): they take their place here, before anything runs them, when they are
+    # for this root file system's platform (/rom: no file in the overlay can hide it). Each is
+    # copied beside its place and renamed over it, then dropped from the stage: a power cut
+    # leaves whole files, and the next boot goes on. For another platform (the new root file
+    # system was refused, init.c: rootfs.sqfs.failed) they never run: the old programs stay, and
+    # the version they are is recorded again (also as the remote image's version, hub_rf offers
+    # that one; and their development build mark), so the update is offered again. Not on a rescue
+    # boot: /data is then the flash's old data, not the USB stick's the stage was made for (it
+    # waits for the boot with the stick). stage.new: one an update did not finish. stage.old: the
+    # stage of this root, set aside by an update cut before it put its own in place (update.sh
+    # stage_commit): it is this root's again.
+    S=/cache/kernel6/stage
+    if [ $RESCUE = 0 ]; then
+        rm -rf $S.new
+        if [ -d $S.old ]; then
+            if [ -d $S ]; then rm -rf $S.old; else mv -f $S.old $S; fi
+        fi
+    fi
+    if [ $RESCUE = 0 ] && [ -d $S ]; then
+        pf=$(cat /rom/etc/harmony/platform 2>/dev/null)
+        [ -n "$pf" ] || pf=v4
+        spf=$(cat $S/platform 2>/dev/null)
+        if [ -n "$spf" ] && [ "$spf" = "$pf" ]; then
+            ok=1
+            for f in $S/bin/* $S/lib/*; do
+                [ -f "$f" ] || continue
+                d=/data/harmony/${f#$S/}
+                mkdir -p "${d%/*}" && cp "$f" "$d.new" && chmod 755 "$d.new" && mv -f "$d.new" "$d" && rm -f "$f" ||
+                    { ok=0; rm -f "$d.new"; }
+            done
+            if [ $ok = 1 ] && { echo "$pf" > /data/harmony/platform.new && mv -f /data/harmony/platform.new /data/harmony/platform; }; then
+                rm -rf $S
+                up "staged Hub programs for $pf installed"
+            else
+                up "staged Hub programs for $pf: not all installed (flash full?), again at the next boot"
+            fi
+        else
+            v=$(cat $S/prev_version 2>/dev/null)
+            # superseded: an update of the running platform replaced this pending crossing and
+            # installed its own programs in place (update.sh apply_kernel6): its record is stale
+            [ -e $S/superseded ] && v=""
+            if [ -n "$v" ]; then
+                for f in VERSION remote_ui.version; do
+                    echo "$v" > /data/harmony/$f.new && mv -f /data/harmony/$f.new /data/harmony/$f
+                done
+                [ -f /etc/harmony_version ] && echo "$v" > /etc/harmony_version
+                if [ -f $S/prev_installed_build ]; then
+                    cp $S/prev_installed_build /data/harmony/installed_build.new &&
+                        mv -f /data/harmony/installed_build.new /data/harmony/installed_build
+                else
+                    rm -f /data/harmony/installed_build
+                fi
+            fi
+            rm -rf $S
+            up "staged Hub programs for ${spf:-an unfinished update} not installed: this root file system is $pf${v:+ (version $v kept)}"
+        fi
+    fi
     if [ "$(readlink /cache/bin/busybox)" != /bin/busybox ]; then
         if [ -f /cache/bin/busybox ] && [ ! -L /cache/bin/busybox ] && [ ! -e /cache/kernel6/busybox ]; then
             mv /cache/bin/busybox /cache/kernel6/busybox
@@ -106,6 +164,40 @@ else
     [ -e /lib/modules ] || ln -s $K/modules /lib/modules
     [ -e /lib/firmware ] || ln -s $D/kernel6/firmware /lib/firmware
 fi
+# Kernel module packages (docs/KERNEL_PACKAGES.md): the drivers this root file system leaves out
+# (USB storage, USB Wi-Fi), downloaded on demand into /cache/kernel6/pkg/<kernel build>/<name>.
+# Only those of this root file system's kernel build load (modprobe.sh); the ones of another
+# build (an update put them there for the root file system it staged) go once that one is not
+# pending any more: written, it is this root file system and its packages are $KP.
+KB=""
+KP=""
+if [ $ROOTFS = 1 ]; then
+    KB=$(cat $K/kpkg.build 2>/dev/null)
+    [ -n "$KB" ] && KP=/cache/kernel6/pkg/$KB
+    if [ ! -e /cache/kernel6/rootfs.sqfs ]; then
+        for d in /cache/kernel6/pkg/*; do
+            [ -d "$d" ] && [ "$d" != "$KP" ] && rm -rf "$d" && echo "rc.sh: kernel module packages of build ${d##*/} removed"
+        done
+    fi
+fi
+# 0 when package $1 can load: installed, or its modules are in this root file system
+kpkg_ok() { ! grep -q "^$1 " $K/kpkg.index 2>/dev/null || { [ -n "$KP" ] && [ -f "$KP/$1/PACKAGE" ]; }; }
+# kpkg_bg_install NAME: one background run of update.sh kpkg-install once a default route is up
+# (at most 3 minutes), as the web API's job kernel_pkg (/tmp/kernel_pkg_running, .log, .rc: its
+# state in GET /api/kernel-packages). It ends with the install: nothing stays resident.
+kpkg_bg_install() {
+    U=/data/harmony/update.sh
+    [ -f $U ] && grep -q 'kpkg-install' $U || return 1
+    cut -d. -f1 /proc/uptime > /tmp/kernel_pkg_running
+    rm -f /tmp/kernel_pkg.rc
+    (n=0
+     while [ $n -lt 90 ] && ! ip route 2>/dev/null | grep -q '^default'; do sleep 2; n=$((n + 1)); done
+     sh $U kpkg-install "$1" > /tmp/kernel_pkg.log 2>&1
+     echo $? > /tmp/kernel_pkg.rc
+     rm -f /tmp/kernel_pkg_running) < /dev/null > /dev/null 2>&1 &
+    return 0
+}
+
 ln -sf ttyATH0 /dev/ttyS0      # the stock name of the UART (Bluetooth)
 mount -t devpts devpts /dev/pts 2>/dev/null || { mkdir -p /dev/pts && mount -t devpts devpts /dev/pts; }
 hostname -F /etc/hostname 2>/dev/null || hostname HarmonyHub
@@ -131,11 +223,13 @@ fi
 # only when the mode changed.
 for t in bccmd hciattach hciconfig; do
     if [ $SERIAL = 0 ]; then
-        [ -e /usr/sbin/$t ] || ln -s $T/$t /usr/sbin/$t
+        [ "$(readlink /usr/sbin/$t 2>/dev/null)" = "$T/$t" ] || ln -sf $T/$t /usr/sbin/$t || echo "rc.sh: failed to link $t"
     else
         [ -e /usr/sbin/$t ] && rm -f /usr/sbin/$t
     fi
 done
+skin=$(cat /data/harmony/skin 2>/dev/null)
+[ -n "$skin" ] || skin=$($T/hub_util mfg skin 2>/dev/null)
 
 up "layout done"
 # --- drivers ---
@@ -147,10 +241,18 @@ R=/sys/bus/platform/devices/1b000000.usb/ci_hdrc.0/role
 waitfor $R 50
 [ $USBDATA = 1 ] && echo host > /tmp/harmony_usb_port_mode   # init.sh: no USB device side
 # The root file system's firmware first (regulatory.db for cfg80211, which loads it with the
-# Wi-Fi driver; the USB Wi-Fi adapters' firmware); /lib/firmware (the data partition: PSKEY
-# files) stays the fallback
+# Wi-Fi driver) and the installed packages' (the USB Wi-Fi adapters' firmware: one path only, so
+# links to both in RAM); /lib/firmware (the data partition: PSKEY files) stays the fallback
+FW=/usr/lib/kernel6/firmware
+if [ -n "$KP" ] && ls -d $KP/*/firmware > /dev/null 2>&1; then
+    FW=/var/volatile/firmware
+    mkdir -p $FW
+    for e in /usr/lib/kernel6/firmware/* $KP/*/firmware/*; do
+        [ -e "$e" ] && [ ! -e "$FW/${e##*/}" ] && ln -s "$e" "$FW/${e##*/}"
+    done
+fi
 [ -f /usr/lib/kernel6/firmware/regulatory.db ] &&
-    echo /usr/lib/kernel6/firmware > /sys/module/firmware_class/parameters/path
+    echo $FW > /sys/module/firmware_class/parameters/path
 
 # USB Wi-Fi adapter (MediaTek MT7610U, MT7612U: mt76x0u, mt76x2u; Realtek RTL8821CU/8811CU,
 # RTL8821AU/8811AU, RTL8812AU, RTL8812BU/8822BU: rtw88_8821cu, rtw88_8821au, rtw88_8812au,
@@ -159,8 +261,10 @@ waitfor $R 50
 # in at boot is the Hub's Wi-Fi in place of the built-in radio (ath9k not loaded), under the same
 # name ath0. The port stays in host mode for the boot then: no USB device side (Wi-Fi setup and
 # network over USB), USB Ethernet and sticks through a USB hub. /tmp/harmony_wifi_adapter names
-# its driver (network_manager.sh keeps host mode for it). Root file system boot only: the firmware is in the squashfs, and the rescue keeps
-# the built-in radio and the USB device side.
+# its driver (network_manager.sh keeps host mode for it). Root file system boot only, and only
+# with the usb-wifi package installed (drivers and firmware; without it the adapter's driver goes
+# to /tmp/harmony_usb_wifi_pkg_missing for the web UI, and the built-in radio stays); the rescue
+# keeps the built-in radio and the USB device side.
 # The driver for a plugged-in adapter: the interfaces' modaliases against these drivers' aliases.
 # Only the aliases of the same vendor and product id go through the glob match (theirs all name
 # both): all of them took 0.8 s per pass on the Hub, these 0.3 s.
@@ -204,6 +308,13 @@ if [ $ROOTFS = 1 ] && [ $RESCUE = 0 ] &&
         done
         up "USB Wi-Fi adapter search: ${WIFI_DRV:-none} ($(( $(uptime_ds) - t0 ))00 ms, $(usb_interfaces) USB interfaces)"
     fi
+    rm -f /tmp/harmony_usb_wifi_pkg_missing
+    if [ -n "$WIFI_DRV" ] && ! kpkg_ok usb-wifi; then
+        echo "$WIFI_DRV" > /tmp/harmony_usb_wifi_pkg_missing
+        up "USB Wi-Fi adapter ($WIFI_DRV): the usb-wifi package is not installed: built-in Wi-Fi, installing it (the adapter at the next restart)"
+        kpkg_bg_install usb-wifi
+        WIFI_DRV=""
+    fi
     if [ -n "$WIFI_DRV" ] && modprobe "$WIFI_DRV"; then
         waitfor /sys/class/net/wlan0 50   # after its firmware loaded
     fi
@@ -223,7 +334,7 @@ if [ $ROOTFS = 1 ] && [ $RESCUE = 0 ] &&
         WIFI_DRV=""
     fi
 fi
-if [ $USBDATA = 0 ] && [ -z "$WIFI_DRV" ]; then
+if [ $USBDATA = 0 ] && [ -z "$WIFI_DRV" ] && [ "$skin" != 115 ]; then
     echo gadget > $R 2>/dev/null || echo "rc.sh: cannot set the USB role"
 fi
 
@@ -241,6 +352,10 @@ up "Wi-Fi driver"
 # (input0), RF (/dev/rfspi), IR (/dev/i2s). harmony_pimento first: it disables JTAG, whose pins
 # are the RF ready line and chip select and the Pair button.
 for m in harmony_pimento evdev harmony_cc2544 harmony_i2s; do
+    if [ "$m" = harmony_cc2544 ] && [ $SERIAL = 1 ]; then
+        echo "rc.sh: skipping harmony_cc2544 on serial console (keeps GPIO 15 / UART RX free)"
+        continue
+    fi
     modprobe $m || echo "rc.sh: $m did not load"
 done
 
@@ -263,18 +378,30 @@ fi
 
 # Hub Pro 2400 (skin 115) Ethernet: the AR9331 MACs and the internal switch (DSA). The stock
 # kernel showed the jack as eth1; here eth1 is a bridge of the switch ports and eth0, so it has
-# a link whichever port the jack is on, and network_manager.sh keeps using eth1.
-skin=$(cat /data/harmony/skin 2>/dev/null)
-[ -n "$skin" ] || skin=$($T/hub_util mfg skin 2>/dev/null)
-if [ "$skin" = 115 ] && modprobe ag71xx && modprobe ar9331 && modprobe bridge; then
-    waitfor /sys/class/net/lan0 50
-    ip link set eth1 name ethsw && ip link set ethsw up
-    brctl addbr eth1
-    for p in eth0 lan0 lan1 lan2 lan3; do
-        [ -e /sys/class/net/$p ] && brctl addif eth1 $p && ip link set $p up
-    done
-    # the bridge keeps eth0's fixed MAC (DTS: Wi-Fi MAC + 1), whichever port joined first
-    ip link set eth1 address "$(cat /sys/class/net/eth0/address)"
+# a link whichever port the jack is on, and network_manager.sh keeps using eth1. bridge (and the
+# switch drivers) need ipv6's symbols: modprobe.sh loads it with disable=1 unless a plugin needs
+# IPv6 (/data/harmony/ipv6), so a Pro 2400 gets IPv6 for a plugin only from the next boot.
+if [ "$skin" = 115 ]; then
+    if modprobe ag71xx && modprobe tag_ar9331 && modprobe ar9331 && modprobe bridge; then
+        waitfor /sys/class/net/lan0 50
+        ip link set eth1 name ethsw && ip link set ethsw up
+        brctl addbr eth1
+        for p in eth0 lan0 lan1 lan2 lan3; do
+            [ -e /sys/class/net/$p ] && brctl addif eth1 $p && ip link set $p up
+        done
+        # Use eth0's mfg@6 MAC for bridge eth1 unless locally administered (erased 0x6 -> ath0 + 1)
+        _eth_mac=$(cat /sys/class/net/eth0/address 2>/dev/null)
+        case "$_eth_mac" in
+            ?[2367abef]:*)
+                _wmac=$(cat /sys/class/net/ath0/address 2>/dev/null)
+                if [ -n "$_wmac" ]; then
+                    _last=$((0x${_wmac##*:} + 1))
+                    _eth_mac=$(printf '%s:%02x' "${_wmac%:*}" "$((_last & 0xff))")
+                fi
+                ;;
+        esac
+        [ -n "$_eth_mac" ] && ip link set eth1 address "$_eth_mac"
+    fi
 fi
 
 up "Hub drivers, factory reset check, Pro Ethernet"
@@ -353,31 +480,84 @@ up "syslog, watchdog, crash records, zram"
 # 192.168.7.1 and gives the PC 192.168.7.2. The network interface is renamed usb0 -> gadget0:
 # network_manager.sh takes usb* for a USB Ethernet adapter. start_usb_eth.sh takes all of it
 # down for host mode.
-if [ $USBDATA = 0 ] && [ -z "$WIFI_DRV" ] && HUB_UTIL=$T/hub_util sh $K/usb_gadget.sh start; then
+if [ "$skin" = 115 ]; then
+    echo none > /tmp/harmony_usb_port_mode
+    echo "rc.sh: Pro 2400 (skin 115): skipping USB gadget"
+elif [ $USBDATA = 0 ] && [ -z "$WIFI_DRV" ] && HUB_UTIL=$T/hub_util sh $K/usb_gadget.sh start; then
     :
 else
     echo "rc.sh: no USB device side"
 fi
 
 [ $RESCUE = 1 ] && echo "rc.sh: the USB stick with the Hub's data is missing: rescue (no Harmony-NG)"
+# The stick could not mount because the usb-storage package of this root file system's kernel
+# build is not on flash (usb_storage.sh boot: usb-pkg-missing; after an update by an update.sh
+# that did not know packages). It is fetched once the Wi-Fi is up, and the Hub restarts onto the
+# stick; when that fails the Hub stays in the rescue. With the root image's own update.sh and
+# hub_util: the flash's Harmony-NG is the copy from the day the data moved to the stick, which may
+# be older than the packages.
+if [ $RESCUE = 1 ] && [ $ROOTFS = 1 ] && [ -n "$KB" ] && [ "$(cat $F/usb-pkg-missing 2>/dev/null)" = "$KB" ]; then
+    echo "rc.sh: the usb-storage package of this system (build $KB) is missing: fetching it"
+    (n=0
+     while [ $n -lt 90 ] && ! ip route 2>/dev/null | grep -q '^default'; do sleep 2; n=$((n + 1)); done
+     HARMONY_HUB_UTIL=$T/hub_util sh $K/update.sh kpkg-install usb-storage > /tmp/kpkg_rescue.log 2>&1
+     rc=$?
+     if [ $rc = 0 ] && [ -f "$KP/usb-storage/PACKAGE" ]; then
+         echo "rc.sh: usb-storage package installed: restarting onto the stick" > /dev/kmsg
+         sync
+         sleep 2
+         echo b > /proc/sysrq-trigger
+     elif [ $rc = 4 ]; then
+         # the update source holds a newer system: the update brings its usb-storage package
+         # (required with the data on a stick) and restarts onto it
+         echo "rc.sh: the usb-storage package comes with a newer system: updating" > /dev/kmsg
+         HARMONY_HUB_UTIL=$T/hub_util sh $K/update.sh apply >> /tmp/kpkg_rescue.log 2>&1 ||
+             echo "rc.sh: that update was not installed (/tmp/kpkg_rescue.log): tools/install_kernel6.py installs a release from a PC" > /dev/kmsg
+     else
+         echo "rc.sh: the usb-storage package could not be installed (/tmp/kpkg_rescue.log): tools/install_kernel6.py does it from a PC" > /dev/kmsg
+     fi) &
+fi
 up "USB device side"
+_dropbear_auth_flags() {
+    _has_key=0
+    for _ak in /home/root/.ssh/authorized_keys /root/.ssh/authorized_keys /etc/dropbear/authorized_keys /data/dropbear/authorized_keys; do
+        [ -f "$_ak" ] || continue
+        if tr -d '\r' < "$_ak" 2>/dev/null |
+           grep -v '^[[:blank:]]*#' |
+           grep -q '^\([[:blank:]]*\([^[:blank:]"]\|"[^"]*"\)\{1,\}[[:blank:]]\)\{0,1\}\(ssh-ed25519\|ssh-rsa\|ecdsa-sha2-nistp256\|ecdsa-sha2-nistp384\|ecdsa-sha2-nistp521\|sk-ssh-ed25519@openssh\.com\|sk-ecdsa-sha2-nistp256@openssh\.com\)[[:blank:]]\{1,\}[A-Za-z0-9+/]\{16,\}=\{0,2\}\([[:blank:]]\|$\)'; then
+            _has_key=1
+            break
+        fi
+    done
+    if [ "$_has_key" = 1 ]; then
+        $T/hub_util mfg clear-root-pw 2>/dev/null || true
+        echo "-s -g"
+    elif $T/hub_util mfg set-root-pw 2>/dev/null; then
+        echo ""
+    else
+        echo "-s -g"
+    fi
+}
 if [ -f /etc/init.d/rcS.local ] && [ $RESCUE = 0 ]; then
     # As the stock rcS: source rcS.local (in a subshell: its emergency branch ends in exit, and
     # PID 1 must not exit), then start /usr/sbin/dropbear, which rcS.local set up.
     load_modules() { :; }   # the stock rcS function: the drivers are loaded above
     ( . /etc/init.d/rcS.local )
-    # key logins only (-s -g): root has no password; a wrapper of rcS.local adds the same flags
-    [ -x /usr/sbin/dropbear ] && /usr/sbin/dropbear -s -g -K 300 -R
+    _ssh_flags=$(_dropbear_auth_flags)
+    # 0.0.0.0:22: Dropbear's default listens on [::] too once IPv6 is loaded (a plugin needs it),
+    # and the password login of a Hub without a key would then be on its global address
+    [ -x /usr/sbin/dropbear ] && /usr/sbin/dropbear -p 0.0.0.0:22 $_ssh_flags -K 300 -R
 else
     # no Harmony-NG: Wi-Fi with the stock configuration, USB Wi-Fi/SSH setup, and SSH
-    if [ $ROOTFS = 1 ] && [ $USBDATA = 0 ] && [ -z "$WIFI_DRV" ] && [ -x "$T/hub_util" ]; then
+    if [ $ROOTFS = 1 ] && [ $USBDATA = 0 ] && [ -z "$WIFI_DRV" ] && [ "$skin" != 115 ] && [ -x "$T/hub_util" ]; then
         (while [ $RESCUE = 1 ] || [ ! -f /etc/init.d/rcS.local ]; do "$T/hub_util" usbwifi >> /tmp/usbwifi.log 2>&1; sleep 2; done) &
     fi
     mkdir -p /var/run/wpa_supplicant /etc/dropbear
     /usr/sbin/wpa_supplicant -B -i ath0 -c /etc/wpa_supplicant.conf
     udhcpc -b -i ath0 -p /var/run/udhcpc.ath0.pid -x hostname:HarmonyHub
+    _ssh_flags=$(_dropbear_auth_flags)
     for d in /usr/sbin/dropbearmulti /data/harmony/bin/dropbearmulti; do
-        [ -x $d ] && { $d dropbear -s -g -K 300 -R; break; }
+        [ -x $d ] && { $d dropbear -p 0.0.0.0:22 $_ssh_flags -K 300 -R; break; }
     done
 fi
 

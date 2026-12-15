@@ -129,6 +129,7 @@ void net_get_iface_ip_mask_mac(const char *ifname,
 int net_is_onboard_eth_device(const char *ifname) {
     if (strcmp(ifname, "eth1") == 0) {
         if (access("/usr/bin/network_switch.sh", F_OK) == 0) return 1;
+        if (access("/sys/class/net/ethsw", F_OK) == 0) return 1;
         FILE *f = fopen(config_store_path("skin"), "r");
         if (f) {
             char buf[16] = {0};
@@ -415,8 +416,13 @@ int net_scan_wifi_networks(cJSON *out_array) {
 }
 
 /* The test itself (lock, files, wait, restore) is in wifi_config.c, shared with hub_util */
+int net_test_wifi_connection_country(const char *ssid, const char *psk, int is_open, int hidden, const char *country,
+                                     char *err_msg, size_t err_len) {
+    return wifi_config_test_country(ssid, psk, is_open, hidden, country, err_msg, err_len);
+}
+
 int net_test_wifi_connection(const char *ssid, const char *psk, int is_open, int hidden, char *err_msg, size_t err_len) {
-    return wifi_config_test(ssid, psk, is_open, hidden, err_msg, err_len);
+    return net_test_wifi_connection_country(ssid, psk, is_open, hidden, NULL, err_msg, err_len);
 }
 
 /* Whether a datagram's source is on a link of this Hub: loopback, or inside the subnet of one
@@ -446,4 +452,35 @@ int net_source_is_private(const struct sockaddr_in *from) {
     uint32_t src = ntohl(from->sin_addr.s_addr);
     if ((src >> 24) == 10 || (src >> 20) == 0xAC1 || (src >> 16) == 0xC0A8 || (src >> 16) == 0xA9FE) return 1;
     return net_source_is_local(from);
+}
+
+void net_sanitize_hostname(const char *hub_name, char *out, size_t out_len) {
+    if (!out || out_len == 0) return;
+    if (!hub_name || !hub_name[0] || strcmp(hub_name, "Harmony Hub") == 0) {
+        snprintf(out, out_len, "%s", "HarmonyHub");
+        return;
+    }
+    size_t max_len = out_len - 1;
+    if (max_len > 63) max_len = 63;
+    size_t pos = 0;
+    int pending_dash = 0;
+    for (const unsigned char *p = (const unsigned char *)hub_name; *p && pos < max_len; p++) {
+        unsigned char c = *p;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+            if (pending_dash && pos > 0) {
+                out[pos++] = '-';
+                if (pos >= max_len) break;
+            }
+            pending_dash = 0;
+            out[pos++] = (char)c;
+        } else if (pos > 0) {
+            pending_dash = 1;
+        }
+    }
+    while (pos > 0 && out[pos - 1] == '-') pos--;
+    if (pos == 0) {
+        snprintf(out, out_len, "%s", "HarmonyHub");
+        return;
+    }
+    out[pos] = '\0';
 }

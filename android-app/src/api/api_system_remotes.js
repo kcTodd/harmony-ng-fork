@@ -58,7 +58,14 @@ export class HarmonyClientSystemRemotes extends HarmonyClientActivitiesDevices {
     return this.postJson(`/api/rf-mapping-save?slot=${slot}`, data);
   }
 
-  async copyRFMapping(fromSlot, toSlot) {
+  async copyRFMapping(fromSlot, toSlot, opts = null) {
+    if (opts && typeof opts === 'object') {
+      return this.postJson(`/api/rf-mapping-copy?from=${fromSlot}&to=${toSlot}`, {
+        from: fromSlot,
+        to: toSlot,
+        ...opts,
+      });
+    }
     return this.request(`/api/rf-mapping-copy?from=${fromSlot}&to=${toSlot}`, { method: 'POST' });
   }
 
@@ -145,8 +152,11 @@ export class HarmonyClientSystemRemotes extends HarmonyClientActivitiesDevices {
      its own transport keeps it */
   withCommandTransport(data) {
     const ct = this.commandTransport;
-    if (!ct || !data || data.transport || String(data.deviceId) !== String(ct.deviceId)) return data;
-    return { ...data, transport: ct.transport };
+    if (!ct || !data || String(data.deviceId) !== String(ct.deviceId)) return data;
+    const out = { ...data };
+    if (!out.transport && ct.transport) out.transport = ct.transport;
+    if ((out.transport === 'plugin' || ct.transport === 'plugin') && !out.plugin && ct.plugin) out.plugin = ct.plugin;
+    return out;
   }
 
   // config goes as one JSON field: copied flat on top, a config key named like a device field
@@ -158,6 +168,9 @@ export class HarmonyClientSystemRemotes extends HarmonyClientActivitiesDevices {
     if (data.config && typeof data.config === 'object') {
       payload.config = JSON.stringify(data.config);
     }
+    if (data.plugins && typeof data.plugins === 'object') {
+      payload.plugins = JSON.stringify(data.plugins);
+    }
     if (data.commands && typeof data.commands === 'object') {
       payload.commands = JSON.stringify(data.commands);
     }
@@ -168,6 +181,9 @@ export class HarmonyClientSystemRemotes extends HarmonyClientActivitiesDevices {
     const payload = { ...data };
     if (data.config && typeof data.config === 'object') {
       payload.config = JSON.stringify(data.config);
+    }
+    if (data.plugins && typeof data.plugins === 'object') {
+      payload.plugins = JSON.stringify(data.plugins);
     }
     if (data.commands && typeof data.commands === 'object') {
       payload.commands = JSON.stringify(data.commands);
@@ -185,8 +201,12 @@ export class HarmonyClientSystemRemotes extends HarmonyClientActivitiesDevices {
     return this.postJson('/ir/device-power', data);
   }
 
-  async deleteCommand(deviceId, command) {
-    return this.postForm('/ir/delete-command', { deviceId, command });
+  async deleteCommand(deviceId, command, opts = {}) {
+    const body = { deviceId, command };
+    if (opts && opts.commandId) body.commandId = String(opts.commandId);
+    if (opts && opts.transport) body.transport = String(opts.transport);
+    if (opts && opts.plugin) body.plugin = String(opts.plugin);
+    return this.postForm('/ir/delete-command', body);
   }
 
   async saveBatchCommands(deviceId, commands) {
@@ -215,7 +235,7 @@ export class HarmonyClientSystemRemotes extends HarmonyClientActivitiesDevices {
         port: data.port || cfg.port || 1883,
         username: data.username || cfg.username || '',
         baseTopic: data.baseTopic || cfg.baseTopic || 'harmony/hub',
-        clientId: data.clientId || cfg.clientId || 'harmony_hub',
+        clientId: data.clientId || cfg.clientId || data.defaultClientId || '',
         discoveryPrefix: data.discoveryPrefix || cfg.discoveryPrefix || 'homeassistant',
         haDiscovery: data.haDiscovery !== undefined ? Boolean(data.haDiscovery) : (cfg.haDiscovery !== undefined ? Boolean(cfg.haDiscovery) : true),
         v2: Boolean(data.v2)
@@ -277,6 +297,7 @@ export class HarmonyClientSystemRemotes extends HarmonyClientActivitiesDevices {
       wifi_mask: data.wifi_mask || '',
       wifi_mac: data.wifi_mac || '',
       wifi_ssid: data.wifi_ssid || '',
+      wifi_country: data.wifi_country !== undefined ? data.wifi_country : undefined,
       netmask: data.netmask || '255.255.255.0',
       gateway: data.gateway || '',
       mac: data.mac || '',
@@ -301,12 +322,25 @@ export class HarmonyClientSystemRemotes extends HarmonyClientActivitiesDevices {
     return this.postJson('/api/usb-storage', { action, ...extra });
   }
 
+  /* Kernel module packages (docs/KERNEL_PACKAGES.md): drivers the Hub downloads on demand */
+  async getKernelPackages() {
+    return this.request('/api/kernel-packages');
+  }
+
+  async kernelPackageAction(action, name) {
+    return this.postJson('/api/kernel-packages', { action, name });
+  }
+
   async scanWifi() {
     return this.request('/api/wifi-scan');
   }
 
   async testWifi(data) {
     return this.postForm('/api/wifi-test', data);
+  }
+
+  async setWifiCountry(country) {
+    return this.postJson('/api/wifi-country', { country }, { timeout: 45000 });
   }
 
   /* a stored fallback network out of both wpa_supplicant files */
@@ -457,7 +491,10 @@ export class HarmonyClientSystemRemotes extends HarmonyClientActivitiesDevices {
   }
 
   async deleteCustomIcon(id, type = 'activity') {
-    return this.request(`/api/custom-icons?id=${encodeURIComponent(id)}&type=${encodeURIComponent(type)}`, {
+    const qs = String(id).toLowerCase().endsWith('.png')
+      ? `filename=${encodeURIComponent(id)}`
+      : `id=${encodeURIComponent(id)}&type=${encodeURIComponent(type)}`;
+    return this.request(`/api/custom-icons?${qs}`, {
       method: 'DELETE'
     });
   }

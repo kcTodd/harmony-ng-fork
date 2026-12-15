@@ -3,15 +3,18 @@
 #include "hub_log.h"
 #include "cmd_range.h"
 #include "cmd_ir_alt.h"
+#include "cmd_class.h"
 #include "resource_cache.h"
 #include "ir_encoder.h"
 #include "ir_i2s.h"
 #include "config_store.h"
 #include "bt_common.h"
+#include "bt_ack.h"
 #include "orchestrator.h"
 #include "hub_events.h"
 #include "ble_adv_payload.h"
 #include "plugin_mgr.h"
+#include "plugin_ipc.h"
 #include "net_device.h"
 #include "net_action.h"
 #include "cJSON.h"
@@ -134,31 +137,38 @@ static void ir_hold_wait_idle(void) {
     while (s_ir_hold.active) pthread_cond_wait(&s_ir_hold.changed, &s_ir_hold.lock);
 }
 
-static void *ir_hold_thread(void *arg) {
-    (void)arg;
-    pthread_mutex_lock(&s_ir_hold.lock);
-    for (;;) {
-        ir_hold_wait_for_key();
-        uint8_t *blob = s_ir_hold.blob;
-        size_t blob_len = s_ir_hold.blob_len;
-        uint8_t ports = s_ir_hold.ports;
-        int min_parts = s_ir_hold.min_parts;
-        int wait_hold = s_ir_hold.wait_hold;
-        int per_hold = s_ir_hold.per_hold;
-        unsigned seen = 0; /* holds that have had their frame */
-        /* one frame per hold: one lost hold must not end the key, so it waits one hold longer */
-        uint64_t extra_ms = per_hold ? HW_IR_HOLD_PER_HOLD_EXTRA_MS : 0;
-        unsigned job = s_ir_hold.job;
-        pthread_mutex_unlock(&s_ir_hold.lock);
+/* Plays start, repeats (fixed_parts >= 0: exact repeat count; < 0: held via s_ir_hold), and
+ * optional finish within one TX session, draining each frame via I2S_DRAIN. */
+static int ir_play_blob_session(const uint8_t *blob, size_t blob_len, uint8_t ports, int fixed_parts,
+                                int min_parts, int wait_hold, int per_hold, uint64_t extra_ms,
+                                int *frames_out, int *timed_out_out) {
+    ir_i2s_tx_hold(1);
+    ir_i2s_part_t *start_p = NULL, *repeat_p = NULL, *finish_p = NULL;
+    ir_i2s_tx_t *tx = NULL;
+    int frames = 0, repeats = 0, timed_out = 0;
+    unsigned seen = 0; /* holds that have had their frame */
+    int rc = ir_i2s_part_encode(blob, blob_len, IR_BLOB_START, &start_p);
+    if (rc == 0) rc = ir_i2s_tx_begin(&tx, ports);
+    if (rc == 0) {
+        rc = ir_i2s_tx_queue(tx, start_p);
+        if (rc == 0) frames = 1;
+    }
+    ir_i2s_part_free(start_p);
 
-        /* one send for the capture mode, from the first frame to the last */
-        ir_i2s_tx_hold(1);
-        int part = IR_BLOB_START, frames = 0, repeats = 0, rc, timed_out = 0;
-        for (;;) {
-            rc = ir_i2s_blast_blob_part(blob, blob_len, part, ports);
-            if (rc != 0) break;
-            frames++;
-            if (part == IR_BLOB_REPEAT) repeats++;
+    if (rc == 0 && (fixed_parts < 0 || fixed_parts > 0)) {
+        /* Pre-encode repeat bitstream once while the start frame is on air */
+        rc = ir_i2s_part_encode(blob, blob_len, IR_BLOB_REPEAT, &repeat_p);
+    }
+    if (rc == 0) {
+        int fin_rc = ir_i2s_part_encode(blob, blob_len, IR_BLOB_FINISH, &finish_p);
+        if (fin_rc != 0 && fin_rc != -ENOENT) rc = fin_rc;
+    }
+    if (rc == 0) rc = ir_i2s_tx_drain(tx);
+
+    while (rc == 0) {
+        if (fixed_parts >= 0) {
+            if (repeats >= fixed_parts) break;
+        } else {
             pthread_mutex_lock(&s_ir_hold.lock);
             int stop = s_ir_hold.stop;
             int late = ir_hold_now_ms() >= s_ir_hold.deadline_ms + extra_ms;
@@ -190,10 +200,50 @@ static void *ir_hold_thread(void *arg) {
                     break;
                 }
             }
-            part = IR_BLOB_REPEAT;
         }
-        if (rc == 0) ir_i2s_blast_blob_part(blob, blob_len, IR_BLOB_FINISH, ports); /* -ENOENT: the code has none */
-        ir_i2s_tx_hold(0);
+        rc = ir_i2s_tx_queue(tx, repeat_p);
+        if (rc == 0) {
+            frames++;
+            repeats++;
+            rc = ir_i2s_tx_drain(tx);
+        }
+        if (rc != 0) break;
+    }
+    if (rc == 0 && finish_p) {
+        rc = ir_i2s_tx_queue(tx, finish_p);
+        if (rc == 0) {
+            frames++;
+            rc = ir_i2s_tx_drain(tx);
+        }
+    }
+    ir_i2s_part_free(repeat_p);
+    ir_i2s_part_free(finish_p);
+    ir_i2s_tx_end(tx);
+    ir_i2s_tx_hold(0);
+    if (frames_out) *frames_out = frames;
+    if (timed_out_out) *timed_out_out = timed_out;
+    return rc;
+}
+
+static void *ir_hold_thread(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&s_ir_hold.lock);
+    for (;;) {
+        ir_hold_wait_for_key();
+        uint8_t *blob = s_ir_hold.blob;
+        size_t blob_len = s_ir_hold.blob_len;
+        uint8_t ports = s_ir_hold.ports;
+        int min_parts = s_ir_hold.min_parts;
+        int wait_hold = s_ir_hold.wait_hold;
+        int per_hold = s_ir_hold.per_hold;
+        /* one frame per hold: one lost hold must not end the key, so it waits one hold longer */
+        uint64_t extra_ms = per_hold ? HW_IR_HOLD_PER_HOLD_EXTRA_MS : 0;
+        unsigned job = s_ir_hold.job;
+        pthread_mutex_unlock(&s_ir_hold.lock);
+
+        int frames = 0, timed_out = 0;
+        int rc = ir_play_blob_session(blob, blob_len, ports, -1, min_parts, wait_hold, per_hold,
+                                      extra_ms, &frames, &timed_out);
 
         pthread_mutex_lock(&s_ir_hold.lock);
         if (rc != 0) {
@@ -309,6 +359,12 @@ void hw_set_mqtt_button_handler(hw_mqtt_button_handler_t handler) {
     g_mqtt_button_handler = handler;
 }
 
+static hw_macro_handler_t s_macro_handler = NULL;
+
+void hw_set_macro_handler(hw_macro_handler_t handler) {
+    s_macro_handler = handler;
+}
+
 int g_dry_run = 0;
 
 __thread int g_live_remote_key = 0;
@@ -421,12 +477,7 @@ int hw_ir_cancel(uint8_t ports) {
 
 /* The parts of one press without the player thread: the start, parts repeat parts, the finish */
 static int ir_play_press(const uint8_t *blob, size_t blob_len, uint8_t ports, int parts) {
-    ir_i2s_tx_hold(1);
-    int rc = ir_i2s_blast_blob_part(blob, blob_len, IR_BLOB_START, ports);
-    for (int i = 0; rc == 0 && i < parts; i++) rc = ir_i2s_blast_blob_part(blob, blob_len, IR_BLOB_REPEAT, ports);
-    if (rc == 0) ir_i2s_blast_blob_part(blob, blob_len, IR_BLOB_FINISH, ports); /* -ENOENT: the code has none */
-    ir_i2s_tx_hold(0);
-    return rc;
+    return ir_play_blob_session(blob, blob_len, ports, parts, 0, 0, 0, 0, NULL, NULL);
 }
 
 /* The toggle bit, as a stock Hub keeps it (device.lua toggleByte): one per device and protocol
@@ -809,7 +860,137 @@ static int send_ir_command(const cJSON *target_dev, const cJSON *target_cmd, con
                            action == HW_BTN_ACTION_PRESS ? held_key : NULL, dev_id);
 }
 
-static int send_match_in(const cJSON *root, const char *target, int match_mode, const char *command, int action, int value) {
+static int cmd_same_slot_local(const cJSON *dev, const cJSON *a, const cJSON *b) {
+    if (!a || !b) return 0;
+    if (!device_is_combined(dev)) return 1;
+    int ta = device_command_transport(dev, a);
+    int tb = device_command_transport(dev, b);
+    if (ta != tb) return 0;
+    if (ta == DEV_TR_PLUGIN) {
+        char pa[64] = {0}, pb[64] = {0};
+        int ha = device_command_plugin_id(dev, a, pa, sizeof(pa));
+        int hb = device_command_plugin_id(dev, b, pb, sizeof(pb));
+        if (ha && hb && strcmp(pa, pb) != 0) return 0;
+    }
+    return 1;
+}
+
+/* Look up a command on dev by command_id (exact "id", falling back to command name if stale),
+ * else by command name (exact, strcasecmp, or command_alt_name), optionally filtered by
+ * transport and plugin_id. When strict_ambig != 0 and multiple commands in different
+ * (transport, plugin) slots match by name, sets *ambiguous_out = 1 and returns NULL. */
+static cJSON *find_device_command(const cJSON *dev, const char *command_id, const char *command,
+                                  const char *transport, const char *plugin_id_filter,
+                                  int strict_ambig, int *ambiguous_out) {
+    if (ambiguous_out) *ambiguous_out = 0;
+    if (!dev) return NULL;
+    cJSON *cmds = cJSON_GetObjectItemCaseSensitive(dev, "commands");
+    if (!cJSON_IsArray(cmds)) return NULL;
+
+    if (command_id && command_id[0]) {
+        cJSON *c = NULL;
+        cJSON_ArrayForEach(c, cmds) {
+            const cJSON *cid = cJSON_GetObjectItemCaseSensitive(c, "id");
+            if (cJSON_IsString(cid) && strcmp(cid->valuestring, command_id) == 0) return c;
+        }
+        if (!command || !command[0]) return NULL;
+        printf("[!] Command id '%s' not found; falling back to name '%s'\n", command_id, command);
+    }
+    if (!command || !command[0]) return NULL;
+
+    int tr_filter = (transport && transport[0]) ? device_command_transport_bit(transport) : 0;
+    if (transport && transport[0] && !tr_filter) return NULL;
+    int has_plug_filter = (plugin_id_filter && plugin_id_filter[0]);
+    int combined = device_is_combined(dev);
+    const char *alt = command_alt_name(command);
+
+    cJSON *first_exact = NULL;
+    cJSON *exact_match = NULL;
+    int diff_slot_exact = 0;
+    cJSON *first_alt = NULL;
+    cJSON *alt_match = NULL;
+    int diff_slot_alt = 0;
+
+    cJSON *c = NULL;
+    cJSON_ArrayForEach(c, cmds) {
+        if (combined && tr_filter && device_command_transport(dev, c) != tr_filter) continue;
+        if (has_plug_filter) {
+            if (combined && device_command_transport(dev, c) != DEV_TR_PLUGIN) continue;
+            char cpid[64] = {0};
+            if (!device_command_plugin_id(dev, c, cpid, sizeof(cpid)) ||
+                strcmp(cpid, plugin_id_filter) != 0) continue;
+        }
+        cJSON *cn = cJSON_GetObjectItemCaseSensitive(c, "name");
+        if (!cJSON_IsString(cn) || !cn->valuestring) continue;
+        if (strcasecmp(cn->valuestring, command) == 0) {
+            if (!first_exact) first_exact = c;
+            else if (!cmd_same_slot_local(dev, first_exact, c)) diff_slot_exact = 1;
+            if (!exact_match) exact_match = c;
+        } else if (alt && strcasecmp(cn->valuestring, alt) == 0) {
+            if (!first_alt) first_alt = c;
+            else if (!cmd_same_slot_local(dev, first_alt, c)) diff_slot_alt = 1;
+            if (!alt_match) alt_match = c;
+        }
+    }
+
+    if (first_exact) {
+        if (strict_ambig && diff_slot_exact) {
+            if (ambiguous_out) *ambiguous_out = 1;
+            return NULL;
+        }
+        return exact_match;
+    }
+    if (strict_ambig && diff_slot_alt) {
+        if (ambiguous_out) *ambiguous_out = 1;
+        return NULL;
+    }
+    return alt_match;
+}
+
+/* exported false on the Home Assistant device or command a send lands on (12.3): the device
+ * itself, or for a Combined device's "ha" command the one its ha {device, key} names */
+static int ha_unexported(const cJSON *item) {
+    return cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(item, "ha"), "exported"));
+}
+
+static int ha_target_unexported(const cJSON *devs, const cJSON *dev, const cJSON *cmd) {
+    if (!device_is_home_assistant(dev)) {
+        const cJSON *ref = cJSON_GetObjectItemCaseSensitive(cmd, "ha");
+        const cJSON *rd = cJSON_GetObjectItemCaseSensitive(ref, "device");
+        const char *rkey = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(ref, "key"));
+        char rid[32] = "";
+        if (cJSON_IsString(rd) && rd->valuestring) snprintf(rid, sizeof(rid), "%s", rd->valuestring);
+        else if (cJSON_IsNumber(rd)) snprintf(rid, sizeof(rid), "%ld", (long)rd->valuedouble);
+        dev = NULL;
+        cmd = NULL;
+        const cJSON *d;
+        cJSON_ArrayForEach(d, devs) {
+            const cJSON *jid = cJSON_GetObjectItemCaseSensitive(d, "id");
+            char did[32] = "";
+            if (cJSON_IsString(jid) && jid->valuestring) snprintf(did, sizeof(did), "%s", jid->valuestring);
+            else if (cJSON_IsNumber(jid)) snprintf(did, sizeof(did), "%ld", (long)jid->valuedouble);
+            if (rid[0] && strcmp(did, rid) == 0 && device_is_home_assistant(d)) {
+                dev = d;
+                break;
+            }
+        }
+        if (!dev) return 0;
+        const cJSON *c;
+        cJSON_ArrayForEach(c, cJSON_GetObjectItemCaseSensitive(dev, "commands")) {
+            const char *k = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(c, "ha"), "key"));
+            if (rkey && k && strcmp(k, rkey) == 0) {
+                cmd = c;
+                break;
+            }
+        }
+    }
+    return ha_unexported(dev) || (cmd && ha_unexported(cmd));
+}
+
+static int send_match_in(const cJSON *root, const char *target, int match_mode,
+                         const char *command_id, const char *command,
+                         const char *transport, const char *plugin_id_filter,
+                         int strict_ambig, int action, int value) {
     int ret = -1;
 
     cJSON *devs = cJSON_GetObjectItemCaseSensitive(root, "devices");
@@ -821,6 +1002,10 @@ static int send_match_in(const cJSON *root, const char *target, int match_mode, 
     cJSON *target_dev = find_device(devs, target, match_mode, target_id_str, sizeof(target_id_str));
     if (!target_dev) {
         return -5;
+    }
+    if (device_is_home_assistant(target_dev) && strcmp(target_id_str, target) != 0) {
+        printf("[!] Device '%s' not found by id: Home Assistant devices are addressed by id\n", target);
+        return HW_ERR_HA_BY_NAME;
     }
 
     int is_bt = 0;
@@ -885,33 +1070,36 @@ static int send_match_in(const cJSON *root, const char *target, int match_mode, 
     if (net_kind) is_mqtt = 0;
 
     /* Find Command */
-    cJSON *cmds = cJSON_GetObjectItemCaseSensitive(target_dev, "commands");
-    cJSON *target_cmd = NULL;
-
-    const char *alt = command_alt_name(command);
-
-    if (cmds && cJSON_IsArray(cmds)) {
-        cJSON *c_elem = NULL;
-        cJSON_ArrayForEach(c_elem, cmds) {
-            cJSON *c_name = cJSON_GetObjectItemCaseSensitive(c_elem, "name");
-            if (c_name && cJSON_IsString(c_name) && c_name->valuestring) {
-                if (strcmp(c_name->valuestring, command) == 0 ||
-                    strcasecmp(c_name->valuestring, command) == 0) {
-                    target_cmd = c_elem;
-                    break;
-                }
-                if (!target_cmd && alt && (strcmp(c_name->valuestring, alt) == 0 ||
-                                          strcasecmp(c_name->valuestring, alt) == 0)) {
-                    target_cmd = c_elem;
-                }
-            }
-        }
+    int ambiguous = 0;
+    cJSON *target_cmd = find_device_command(target_dev, command_id, command, transport, plugin_id_filter,
+                                            strict_ambig, &ambiguous);
+    if (ambiguous) {
+        return HW_ERR_AMBIGUOUS_CMD;
     }
+    const char *resolved_name = cJSON_GetStringValue(target_cmd ? cJSON_GetObjectItemCaseSensitive(target_cmd, "name") : NULL);
+    const char *cmd_label = (resolved_name && resolved_name[0]) ? resolved_name : (command ? command : "");
+    command = cmd_label;
 
     /* a combined device sends only its saved commands, each over its own transport */
     int combined = device_is_combined(target_dev);
     if (!target_cmd && (combined || (!is_mqtt && !is_plugin))) {
         return -6;
+    }
+    int is_macro_cmd = target_cmd && device_command_is_macro(target_cmd);
+    /* Home Assistant devices, and a Combined device's "ha" commands, go to the bridge (12.4,
+     * not implemented yet): never out as infrared or over another transport */
+    if (!is_macro_cmd && (device_is_home_assistant(target_dev) || (combined && device_command_transport(target_dev, target_cmd) == DEV_TR_HA))) {
+        if (ha_target_unexported(devs, target_dev, target_cmd)) {
+            printf("[!] Command '%s' of device '%s' not sent: not exported by Home Assistant\n",
+                   command, dev_name[0] ? dev_name : target);
+            return HW_ERR_HA_NOT_EXPORTED;
+        }
+        printf("[!] Command '%s' of device '%s' not sent: Home Assistant commands are not sent yet\n",
+               command, dev_name[0] ? dev_name : target);
+        return HW_ERR_HA_NOT_SENT;
+    }
+    if (combined && !plugin_id[0]) {
+        device_command_plugin_id(target_dev, target_cmd, plugin_id, sizeof(plugin_id));
     }
 
     check_and_trigger_bt_reconnect_for_command(devs, target_id_str[0] ? target_id_str : target, dev_name, command);
@@ -953,7 +1141,7 @@ static int send_match_in(const cJSON *root, const char *target, int match_mode, 
 
     /* Combined device: the command's transport decides, not the guesses above or below; the
      * plugin's settings (infrared alternative, range) apply only to a plugin command */
-    if (combined) {
+    if (combined && !is_macro_cmd) {
         int tr = device_command_transport(target_dev, target_cmd);
         if (!tr) {
             printf("[!] Command '%s' of device '%s' not sent: its transport is not on the device's list\n",
@@ -961,8 +1149,16 @@ static int send_match_in(const cJSON *root, const char *target, int match_mode, 
             return HW_ERR_TRANSPORT_OFF;
         }
         is_plugin = tr == DEV_TR_PLUGIN;
-        /* the infrared alternative reads the plugin's config: only with a plugin on the device */
-        dev_is_plugin = dev_is_plugin && tr == DEV_TR_PLUGIN;
+        if (is_plugin) {
+            device_command_plugin_id(target_dev, target_cmd, plugin_id, sizeof(plugin_id));
+            if (!plugin_id[0] || !device_has_plugin_id(target_dev, plugin_id)) {
+                printf("[!] Command '%s' of device '%s' not sent: plugin '%s' is not on the device\n",
+                       command, dev_name[0] ? dev_name : target, plugin_id);
+                return HW_ERR_TRANSPORT_OFF;
+            }
+        }
+        /* the infrared alternative reads the plugin's config: only when the device itself has that plugin */
+        dev_is_plugin = is_plugin;
         is_mqtt = tr == DEV_TR_MQTT;
         is_bt = tr == DEV_TR_BT;
         net_kind = tr == DEV_TR_HTTP ? NET_KIND_HTTP : tr == DEV_TR_TCP ? NET_KIND_TCP : NET_KIND_NONE;
@@ -972,7 +1168,10 @@ static int send_match_in(const cJSON *root, const char *target, int match_mode, 
      * named by the command's irWhen is on, the command goes out as infrared with irKeyCode, the
      * way an IR device's command does (a TV that ignores some keys over its network API). Only
      * the device as held in memory is read: no file in the key path. */
-    const char *ir_alt_code = (dev_is_plugin && target_cmd) ? cmd_ir_alt_active(target_dev, target_cmd) : NULL;
+    const cJSON *plug_cfg = (is_plugin && plugin_id[0]) ? device_plugin_config(target_dev, plugin_id) : NULL;
+    const char *ir_alt_code = (dev_is_plugin && target_cmd)
+                              ? cmd_ir_alt_active_cfg(plug_cfg ? plug_cfg : cJSON_GetObjectItemCaseSensitive(target_dev, "config"), target_cmd)
+                              : NULL;
     if (ir_alt_code) is_plugin = 0;
 
     /* A plugin command with "range": [min, max] takes only a value in that range, and needs one */
@@ -999,11 +1198,23 @@ static int send_match_in(const cJSON *root, const char *target, int match_mode, 
         }
     }
 
-    if (!combined && (strncmp(keycode_str, "HID:", 4) == 0 || strncmp(keycode_str, "hid:", 4) == 0 ||
-        strncasecmp(keycode_str, "G:HID", 5) == 0 ||
+    /* "PS3:<hex>" is a BD Remote key for the paired PS3 host: Bluetooth only, whatever the device type */
+    if (!combined && !is_macro_cmd && (strncmp(keycode_str, "HID:", 4) == 0 || strncmp(keycode_str, "hid:", 4) == 0 ||
+        strncasecmp(keycode_str, "G:HID", 5) == 0 || strncasecmp(keycode_str, "PS3:", 4) == 0 ||
         strcasecmp(command, "Connect") == 0 || strcasecmp(command, "Disconnect") == 0 ||
         strcasecmp(command, "BT_CONNECT") == 0 || strcasecmp(command, "BT_DISCONNECT") == 0)) {
         is_bt = 1;
+    }
+
+    /* Enforce command class (docs/INPUT_MODEL.md): fire_once commands execute once on press (as TAP)
+     * and ignore repeats and releases across all inputs and transports. */
+    if (target_cmd && !hw_command_is_repeatable(target_dev, target_cmd)) {
+        if (action == HW_BTN_ACTION_REPEAT) return 0;
+        if (action == HW_BTN_ACTION_RELEASE) {
+            if (!(is_mqtt || strncmp(keycode_str, "G:MQTT", 6) == 0)) return 0;
+        } else if (action == HW_BTN_ACTION_PRESS) {
+            action = HW_BTN_ACTION_TAP;
+        }
     }
 
     int inter_device_delay = 500;
@@ -1036,6 +1247,8 @@ static int send_match_in(const cJSON *root, const char *target, int match_mode, 
     clock_gettime(CLOCK_MONOTONIC, &ts);
     uint64_t now_ms = (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
     const char *actual_dev_id = target_id_str[0] ? target_id_str : target;
+    const char *cmd_id_key = cJSON_GetStringValue(target_cmd ? cJSON_GetObjectItemCaseSensitive(target_cmd, "id") : NULL);
+    const char *debounce_cmd = (cmd_id_key && cmd_id_key[0]) ? cmd_id_key : command;
 
     /* 90ms debounce rejection: drop rapid duplicate press/tap pulses on the same button. The
      * window runs from the arrival of the previous accepted press or tap: it used to run from
@@ -1043,7 +1256,7 @@ static int send_match_in(const cJSON *root, const char *target, int match_mode, 
     if (action == HW_BTN_ACTION_TAP || action == HW_BTN_ACTION_PRESS) {
         if (s_last_press_ms > 0 &&
             strcmp(s_last_press_dev, actual_dev_id) == 0 &&
-            strcmp(s_last_press_cmd, command) == 0) {
+            strcmp(s_last_press_cmd, debounce_cmd) == 0) {
             uint64_t elapsed = (arrival_ms > s_last_press_ms) ? (arrival_ms - s_last_press_ms) : 0;
             if (elapsed < 90) {
                 pthread_mutex_unlock(&s_hw_cmd_lock);
@@ -1052,7 +1265,7 @@ static int send_match_in(const cJSON *root, const char *target, int match_mode, 
         }
         s_last_press_ms = arrival_ms;
         snprintf(s_last_press_dev, sizeof(s_last_press_dev), "%s", actual_dev_id);
-        snprintf(s_last_press_cmd, sizeof(s_last_press_cmd), "%s", command);
+        snprintf(s_last_press_cmd, sizeof(s_last_press_cmd), "%s", debounce_cmd);
     }
 
     /* The gaps between two commands are for sequences (activity steps, command lists, API
@@ -1084,11 +1297,26 @@ static int send_match_in(const cJSON *root, const char *target, int match_mode, 
 
     int is_ble_adv = (strncmp(keycode_str, BLE_ADV_KEYCODE_PREFIX, BLE_ADV_KEYCODE_PREFIX_LEN) == 0);
 
+    if (is_macro_cmd) {
+        if (action == HW_BTN_ACTION_RELEASE || action == HW_BTN_ACTION_REPEAT) {
+            pthread_mutex_unlock(&s_hw_cmd_lock);
+            return 0;
+        }
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        s_last_cmd_time_ms = (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+        strncpy(s_last_device_id, target_id_str[0] ? target_id_str : target, sizeof(s_last_device_id) - 1);
+        s_last_device_id[sizeof(s_last_device_id) - 1] = '\0';
+        strncpy(s_last_cmd_name, command, sizeof(s_last_cmd_name) - 1);
+        s_last_cmd_name[sizeof(s_last_cmd_name) - 1] = '\0';
+        pthread_mutex_unlock(&s_hw_cmd_lock);
+        return s_macro_handler ? s_macro_handler(actual_dev_id, target_cmd) : -1;
+    }
+
     if (ir_alt_code) {
         /* repeats as a command of an IR device gets when it has none (config_sanitize.c) */
         ret = send_ir_command(target_dev, target_cmd, ir_alt_code, ir_ports, actual_dev_id, command, action, 3);
     } else if (is_plugin && plugin_id[0]) {
-        cJSON *j_cfg = cJSON_GetObjectItemCaseSensitive(target_dev, "config");
+        const cJSON *j_cfg = device_plugin_config(target_dev, plugin_id);
         ret = hw_plugin_command_send(plugin_id, actual_dev_id, dev_name, plug_cmd, action, value, j_cfg ? j_cfg : target_dev);
     } else if (net_kind) {
         /* One request per press, like a BLE broadcast: the remote sends a hold every 300 ms, so
@@ -1236,19 +1464,30 @@ static int send_match_in(const cJSON *root, const char *target, int match_mode, 
                  * With debug logging on, a key from a remote also carries its times (key trace). */
                 char msg[320];
                 int mlen;
+                /* A request id when hub_btstack answers them (bt_ack.h): it replies ACK when the
+                 * report went to the host, NACK with the reason when not. Never waited for here: a
+                 * NACK of a press or tap is logged by the reader thread; a caller that wants the
+                 * answer (bt_ack_track_begin) waits outside s_hw_cmd_lock. Without a HELLO from
+                 * hub_btstack (an older one) the line is the same as before. */
+                char label[64];
+                snprintf(label, sizeof(label), "'%.24s' (%.30s)", command, dev_name[0] ? dev_name : actual_dev_id);
+                uint32_t req = bt_ack_begin(label, action != HW_BTN_ACTION_RELEASE);
+                char req_txt[24] = "";
+                if (req) snprintf(req_txt, sizeof(req_txt), " req=%u", (unsigned)req);
                 if (g_key_trace_rx_ms && is_debug_log_enabled()) {
                     struct timespec tts;
                     clock_gettime(CLOCK_MONOTONIC, &tts);
                     unsigned long long write_ms = (unsigned long long)tts.tv_sec * 1000ULL + (unsigned long long)tts.tv_nsec / 1000000ULL;
-                    mlen = snprintf(msg, sizeof(msg), "TARGET %s\nTS %llu %llu %llu\n%s", bdaddr,
+                    mlen = snprintf(msg, sizeof(msg), "TARGET %s%s\nTS %llu %llu %llu\n%s", bdaddr, req_txt,
                                     g_key_trace_rx_ms, g_key_trace_daemon_ms, write_ms, pipe_cmd);
                 } else {
-                    mlen = snprintf(msg, sizeof(msg), "TARGET %s\n%s", bdaddr, pipe_cmd);
+                    mlen = snprintf(msg, sizeof(msg), "TARGET %s%s\n%s", bdaddr, req_txt, pipe_cmd);
                 }
                 ssize_t w = (mlen > 0 && mlen < (int)sizeof(msg)) ? write(bfd, msg, (size_t)mlen) : -1;
                 int werr = errno;
                 close(bfd);
                 ret = (w == mlen) ? 0 : -1;
+                if (ret != 0) bt_ack_cancel(req);
                 if (ret != 0) {
                     printf("[!] Bluetooth key not handed to hub_btstack (%s): %.*s\n", w < 0 ? strerror(werr) : "short write",
                            (int)strcspn(pipe_cmd, "\n"), pipe_cmd);
@@ -1321,65 +1560,97 @@ int hw_command_value_in_range(const cJSON *cmd, int value) {
     return value >= cJSON_GetArrayItem(r, 0)->valueint && value <= cJSON_GetArrayItem(r, 1)->valueint;
 }
 
-int hw_device_command_needs_value(const char *target, int match_mode, const char *command) {
-    if (!target || !command) return 0;
+int hw_device_command_needs_value_ref(const char *target, int match_mode,
+                                      const char *command_id, const char *command,
+                                      const char *transport, const char *plugin_id_filter) {
+    if (!target || ((!command_id || !command_id[0]) && (!command || !command[0]))) return 0;
     struct cfg_snap *snap = NULL;
     const cJSON *root = get_device_list_acquire(&snap);
     if (!root) return 0;
     int needs = 0;
     const cJSON *devs = cJSON_GetObjectItemCaseSensitive(root, "devices");
     const cJSON *dev = cJSON_IsArray(devs) ? find_device(devs, target, match_mode, NULL, 0) : NULL;
-    const cJSON *c = NULL;
-    cJSON_ArrayForEach(c, (dev ? cJSON_GetObjectItemCaseSensitive(dev, "commands") : NULL)) {
-        const cJSON *cn = cJSON_GetObjectItemCaseSensitive(c, "name");
-        if (!cJSON_IsString(cn) || strcasecmp(cn->valuestring, command) != 0) continue;
+    int ambiguous = 0;
+    const cJSON *c = dev ? find_device_command(dev, command_id, command, transport, plugin_id_filter, 0, &ambiguous) : NULL;
+    if (c) {
         const cJSON *kc = cJSON_GetObjectItemCaseSensitive(c, "keyCode");
         if (!cJSON_IsString(kc)) kc = cJSON_GetObjectItemCaseSensitive(c, "raw");
-        /* a combined device: the command's own transport, as the sender decides */
         int plugin = device_is_combined(dev) ? device_command_transport(dev, c) == DEV_TR_PLUGIN
                                              : (plugin_mgr_device_plugin_id(dev, NULL, 0) ||
                                                 (cJSON_IsString(kc) && strncasecmp(kc->valuestring, "PLUGIN:", 7) == 0));
-        /* A command sent as infrared ignores the value: no value needed while its switch is on */
-        needs = plugin && !(plugin_mgr_device_plugin_id(dev, NULL, 0) && cmd_ir_alt_active(dev, c)) &&
+        char pid[64] = {0};
+        const cJSON *plug_cfg = (plugin && device_command_plugin_id(dev, c, pid, sizeof(pid)))
+                                ? device_plugin_config(dev, pid)
+                                : cJSON_GetObjectItemCaseSensitive(dev, "config");
+        needs = plugin && !(plug_cfg && cmd_ir_alt_active_cfg(plug_cfg, c)) &&
                 cmd_range_valid(cJSON_GetObjectItemCaseSensitive(c, "range"));
-        break;
     }
     release_device_list(&snap);
     return needs;
 }
 
-static int hw_device_command_send_match(const char *target, int match_mode, const char *command, int action, int value) {
+int hw_device_command_needs_value(const char *target, int match_mode, const char *command) {
+    return hw_device_command_needs_value_ref(target, match_mode, NULL, command, NULL, NULL);
+}
+
+static int hw_device_command_send_match(const char *target, int match_mode,
+                                        const char *command_id, const char *command,
+                                        const char *transport, const char *plugin_id_filter,
+                                        int strict_ambig, int action, int value) {
     s_send_wait_ms = 0;
-    if (!target || !command) return -1;
+    if (!target || ((!command_id || !command_id[0]) && (!command || !command[0]))) return -1;
 
     /* The shared device list (no copy per key): a save meanwhile publishes a new one and leaves
      * this one alone until it is released */
     struct cfg_snap *snap = NULL;
     const cJSON *root = get_device_list_acquire(&snap);
     if (!root) return -4;
-    int ret = send_match_in(root, target, match_mode, command, action, value);
+    int ret = send_match_in(root, target, match_mode, command_id, command, transport, plugin_id_filter, strict_ambig, action, value);
     release_device_list(&snap);
     return ret;
 }
 
+static __thread char t_last_plugin_req_id[PLUGIN_IPC_REQ_ID_MAX];
+
+void hw_plugin_last_req_id(char *out, size_t out_sz) {
+    if (!out || out_sz == 0) return;
+    snprintf(out, out_sz, "%s", t_last_plugin_req_id);
+}
+
+int hw_device_command_send_ref(const char *target, int match_mode,
+                               const char *command_id, const char *command,
+                               const char *transport, const char *plugin_id,
+                               int action, int value) {
+    t_last_plugin_req_id[0] = '\0';
+    return hw_device_command_send_match(target, match_mode, command_id, command, transport, plugin_id, 0, action, value);
+}
+
+int hw_device_command_send_api_ref(const char *target, int match_mode,
+                                   const char *command_id, const char *command,
+                                   const char *transport, const char *plugin_id,
+                                   int action, int value) {
+    t_last_plugin_req_id[0] = '\0';
+    return hw_device_command_send_match(target, match_mode, command_id, command, transport, plugin_id, 1, action, value);
+}
+
 int hw_device_command_send_action(const char *target, int match_mode, const char *command, int action) {
-    return hw_device_command_send_match(target, match_mode, command, action, HW_VALUE_NONE);
+    return hw_device_command_send_match(target, match_mode, NULL, command, NULL, NULL, 0, action, HW_VALUE_NONE);
 }
 
 int hw_device_command_send_value(const char *target, int match_mode, const char *command, int action, int value) {
-    return hw_device_command_send_match(target, match_mode, command, action, value);
+    return hw_device_command_send_match(target, match_mode, NULL, command, NULL, NULL, 0, action, value);
 }
 
 int hw_device_command_send(const char *device_id, const char *command) {
-    return hw_device_command_send_match(device_id, 0, command, HW_BTN_ACTION_TAP, HW_VALUE_NONE);
+    return hw_device_command_send_match(device_id, 0, NULL, command, NULL, NULL, 0, HW_BTN_ACTION_TAP, HW_VALUE_NONE);
 }
 
 int hw_device_command_send_by_id(const char *device_id, const char *command) {
-    return hw_device_command_send_match(device_id, 1, command, HW_BTN_ACTION_TAP, HW_VALUE_NONE);
+    return hw_device_command_send_match(device_id, 1, NULL, command, NULL, NULL, 0, HW_BTN_ACTION_TAP, HW_VALUE_NONE);
 }
 
 int hw_device_command_send_by_name(const char *device_name, const char *command) {
-    return hw_device_command_send_match(device_name, 2, command, HW_BTN_ACTION_TAP, HW_VALUE_NONE);
+    return hw_device_command_send_match(device_name, 2, NULL, command, NULL, NULL, 0, HW_BTN_ACTION_TAP, HW_VALUE_NONE);
 }
 
 static int device_exists_in(const cJSON *root, const char *target, int match_mode) {
@@ -1442,49 +1713,55 @@ static int device_command_exists_in(const cJSON *root, const char *target, int m
     return 0;
 }
 
-int hw_device_command_transport_off(const char *target, int match_mode, const char *command) {
-    if (!target || !target[0] || !command || !command[0]) return 0;
+int hw_device_command_transport_off_ref(const char *target, int match_mode,
+                                        const char *command_id, const char *command,
+                                        const char *transport, const char *plugin_id) {
+    if (!target || !target[0] || ((!command_id || !command_id[0]) && (!command || !command[0]))) return 0;
     struct cfg_snap *snap = NULL;
     const cJSON *root = get_device_list_acquire(&snap);
     if (!root) return 0;
     int off = 0;
     const cJSON *devs = cJSON_GetObjectItemCaseSensitive(root, "devices");
     const cJSON *dev = cJSON_IsArray(devs) ? find_device(devs, target, match_mode, NULL, 0) : NULL;
-    const cJSON *c = NULL;
-    cJSON_ArrayForEach(c, ((dev && device_is_combined(dev)) ? cJSON_GetObjectItemCaseSensitive(dev, "commands") : NULL)) {
-        const cJSON *cn = cJSON_GetObjectItemCaseSensitive(c, "name");
-        if (!cJSON_IsString(cn) || strcasecmp(cn->valuestring, command) != 0) continue;
-        off = device_command_transport(dev, c) == 0;
-        break;
+    if (dev && device_is_combined(dev)) {
+        int ambig = 0;
+        const cJSON *c = find_device_command(dev, command_id, command, transport, plugin_id, 0, &ambig);
+        if (c) {
+            int tr = device_command_transport(dev, c);
+            if (!tr) off = 1;
+            else if (tr == DEV_TR_PLUGIN) {
+                char pid[64] = {0};
+                device_command_plugin_id(dev, c, pid, sizeof(pid));
+                if (!pid[0] || !device_has_plugin_id(dev, pid)) off = 1;
+            }
+        }
     }
     release_device_list(&snap);
     return off;
+}
+
+int hw_device_command_transport_off(const char *target, int match_mode, const char *command) {
+    return hw_device_command_transport_off_ref(target, match_mode, NULL, command, NULL, NULL);
 }
 
 /* The send path's choice of transport, for one command: 1 when it goes to hub_btstack. A combined
  * device by the command's transport; any other device as hw_device_command_send_action() picks it:
  * a plugin, network or BLE advertising command first, then a BT device, a HID: code or a link
  * command. An infrared device that names a Bluetooth host (bdaddr) is not Bluetooth, nor is a
- * command the device does not have (the sender refuses it). */
-static int device_command_is_bt(const cJSON *dev, const char *command) {
-    const cJSON *cmds = cJSON_GetObjectItemCaseSensitive(dev, "commands");
-    if (!cJSON_IsArray(cmds)) cmds = NULL;
-    const char *alt = command_alt_name(command);
-    const cJSON *cmd = NULL, *c = NULL;
-    cJSON_ArrayForEach(c, cmds) {
-        const cJSON *cn = cJSON_GetObjectItemCaseSensitive(c, "name");
-        if (!cJSON_IsString(cn) || !cn->valuestring) continue;
-        if (strcasecmp(cn->valuestring, command) == 0) { cmd = c; break; }
-        if (!cmd && alt && strcasecmp(cn->valuestring, alt) == 0) cmd = c;
-    }
+ * command the device does not have (cmd NULL: the sender refuses it). cmd is the command object
+ * find_device_command() gave, as the sender found it: with one name on two transports of a
+ * combined device, its name alone does not say which one goes out. */
+static int device_command_is_bt(const cJSON *dev, const cJSON *cmd) {
     /* a command the device does not have is refused by the sender (-6): nothing goes out */
-    if (!cmd) return 0;
+    if (!dev || !cmd) return 0;
+    /* a macro is run by hw_macro.c, step by step later: the command itself writes no key line */
+    if (device_command_is_macro(cmd)) return 0;
     if (device_is_combined(dev)) return device_command_transport(dev, cmd) == DEV_TR_BT;
 
     char plugin_id[64];
     if (plugin_mgr_device_plugin_id(dev, plugin_id, sizeof(plugin_id)) || net_device_kind(dev)) return 0;
-    const cJSON *kc = cmd ? cJSON_GetObjectItemCaseSensitive(cmd, "keyCode") : NULL;
-    if (!cJSON_IsString(kc) || !kc->valuestring[0]) kc = cmd ? cJSON_GetObjectItemCaseSensitive(cmd, "raw") : NULL;
+    const cJSON *kc = cJSON_GetObjectItemCaseSensitive(cmd, "keyCode");
+    if (!cJSON_IsString(kc) || !kc->valuestring[0]) kc = cJSON_GetObjectItemCaseSensitive(cmd, "raw");
     const char *code = cJSON_IsString(kc) && kc->valuestring ? kc->valuestring : "";
     if (strncasecmp(code, "PLUGIN:", 7) == 0 ||
         strncmp(code, BLE_ADV_KEYCODE_PREFIX, BLE_ADV_KEYCODE_PREFIX_LEN) == 0) return 0;
@@ -1492,21 +1769,69 @@ static int device_command_is_bt(const cJSON *dev, const char *command) {
     const cJSON *type = cJSON_GetObjectItemCaseSensitive(dev, "type");
     if (cJSON_IsString(type) && type->valuestring &&
         (strcasecmp(type->valuestring, "BT") == 0 || strcasestr(type->valuestring, "bluetooth"))) return 1;
+    const char *name = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(cmd, "name"));
+    if (!name) name = "";
     return strncasecmp(code, "HID:", 4) == 0 || strncasecmp(code, "G:HID", 5) == 0 ||
-           strcasecmp(command, "Connect") == 0 || strcasecmp(command, "Disconnect") == 0 ||
-           strcasecmp(command, "BT_CONNECT") == 0 || strcasecmp(command, "BT_DISCONNECT") == 0;
+           strncasecmp(code, "PS3:", 4) == 0 ||
+           strcasecmp(name, "Connect") == 0 || strcasecmp(name, "Disconnect") == 0 ||
+           strcasecmp(name, "BT_CONNECT") == 0 || strcasecmp(name, "BT_DISCONNECT") == 0;
 }
 
 int hw_device_command_is_bt(const char *target, int match_mode, const char *command) {
-    if (!target || !target[0] || !command || !command[0]) return 0;
+    return hw_device_command_is_bt_ref(target, match_mode, NULL, command, NULL, NULL);
+}
+
+int hw_device_command_is_bt_ref(const char *target, int match_mode, const char *command_id, const char *command,
+                                const char *transport, const char *plugin_id) {
+    int by_id = command_id && command_id[0];
+    if (!target || !target[0] || (!by_id && (!command || !command[0]))) return 0;
     struct cfg_snap *snap = NULL;
     const cJSON *root = get_device_list_acquire(&snap);
     if (!root) return 0;
     const cJSON *devs = cJSON_GetObjectItemCaseSensitive(root, "devices");
     const cJSON *dev = cJSON_IsArray(devs) ? find_device(devs, target, match_mode, NULL, 0) : NULL;
-    int bt = dev ? device_command_is_bt(dev, command) : 0;
+    /* the command the sender takes: by id (its name, when the id is stale), else by name, with the
+     * request's transport and plugin as filters */
+    int ambig = 0;
+    const cJSON *cmd = dev ? find_device_command(dev, command_id, command, transport, plugin_id, 0, &ambig) : NULL;
+    int bt = device_command_is_bt(dev, cmd);
     release_device_list(&snap);
     return bt;
+}
+
+int hw_device_command_exists_ref(const char *target, int match_mode,
+                                 const char *command_id, const char *command,
+                                 const char *transport, const char *plugin_id) {
+    if (!target || !target[0] || ((!command_id || !command_id[0]) && (!command || !command[0]))) return 0;
+    struct cfg_snap *snap = NULL;
+    const cJSON *root = get_device_list_acquire(&snap);
+    if (!root) return 0;
+    int found = 0;
+    if (command_id && command_id[0]) {
+        const cJSON *devs = cJSON_GetObjectItemCaseSensitive(root, "devices");
+        const cJSON *dev = cJSON_IsArray(devs) ? find_device(devs, target, match_mode, NULL, 0) : NULL;
+        int ambig = 0;
+        if (dev && find_device_command(dev, command_id, command, transport, plugin_id, 0, &ambig)) found = 1;
+    } else {
+        found = device_command_exists_in(root, target, match_mode, command);
+    }
+    release_device_list(&snap);
+    return found;
+}
+
+int hw_device_command_ambiguous_ref(const char *target, int match_mode,
+                                    const char *command_id, const char *command,
+                                    const char *transport, const char *plugin_id) {
+    if (!target || !target[0]) return 0;
+    struct cfg_snap *snap = NULL;
+    const cJSON *root = get_device_list_acquire(&snap);
+    if (!root) return 0;
+    const cJSON *devs = cJSON_GetObjectItemCaseSensitive(root, "devices");
+    const cJSON *dev = cJSON_IsArray(devs) ? find_device(devs, target, match_mode, NULL, 0) : NULL;
+    int ambig = 0;
+    if (dev) (void)find_device_command(dev, command_id, command, transport, plugin_id, 1, &ambig);
+    release_device_list(&snap);
+    return ambig;
 }
 
 int hw_device_command_exists(const char *target, int match_mode, const char *command) {
@@ -1641,8 +1966,16 @@ int hw_plugin_command_send(const char *plugin_id, const char *dev_id, const char
     sun.sun_family = AF_UNIX;
     strncpy(sun.sun_path, sock_path, sizeof(sun.sun_path) - 1);
 
+    char req_id[PLUGIN_IPC_REQ_ID_MAX] = {0};
+    if (!g_dry_run && plugin_ipc_alloc_req(plugin_id, dev_id, command, req_id, sizeof(req_id)) == 0) {
+        snprintf(t_last_plugin_req_id, sizeof(t_last_plugin_req_id), "%s", req_id);
+    } else {
+        t_last_plugin_req_id[0] = '\0';
+    }
+
     cJSON *msg = cJSON_CreateObject();
     if (msg) {
+        if (req_id[0]) cJSON_AddStringToObject(msg, "id", req_id);
         cJSON_AddStringToObject(msg, "plugin_id", plugin_id);
         cJSON_AddStringToObject(msg, "hub_name", hub_name);
         cJSON_AddStringToObject(msg, "device_id", dev_id ? dev_id : "");

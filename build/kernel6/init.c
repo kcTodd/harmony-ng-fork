@@ -270,34 +270,42 @@ static int link_target_exists(const char *upper, const char *dir, const char *ta
  * an entry the root file system also has goes (stock-era copies, whiteouts that hide its
  * programs), and so does a link that points nowhere (stock links to /data/dropbearmulti).
  * What Harmony-NG adds there (its /usr/sbin/dropbear wrapper) stays. */
-static void clean_system_dirs(const char *upper) {
-    static const char *const dirs[] = { "bin", "sbin", "usr/bin", "usr/sbin" };
-    char path[512], low[512], target[256];
+static void clean_system_dir(const char *upper, const char *rel) {
+    char path[512], low[512], target[256], sub[512];
     struct stat st;
-    for (int i = 0; i < 4; i++) {
-        snprintf(path, sizeof(path), "%s/%s", upper, dirs[i]);
-        DIR *d = opendir(path);
-        if (!d) continue;
-        struct dirent *e;
-        while ((e = readdir(d))) {
-            if (e->d_name[0] == '.' && (!e->d_name[1] || (e->d_name[1] == '.' && !e->d_name[2])))
-                continue;
-            snprintf(path, sizeof(path), "%s/%s/%s", upper, dirs[i], e->d_name);
-            snprintf(low, sizeof(low), "/rom/%s/%s", dirs[i], e->d_name);
-            if (lstat(path, &st) != 0 || S_ISDIR(st.st_mode)) continue;
-            int drop = lstat(low, &(struct stat){0}) == 0;
-            if (!drop && S_ISLNK(st.st_mode)) {
-                ssize_t n = readlink(path, target, sizeof(target) - 1);
-                if (n > 0) {
-                    target[n] = 0;
-                    drop = !link_target_exists(upper, dirs[i], target);
-                }
-            }
-            if (!drop && S_ISCHR(st.st_mode) && st.st_rdev == 0) drop = 1;   /* lone whiteout */
-            if (drop && unlink(path) == 0) msg("removed", path, 0);
+    snprintf(path, sizeof(path), "%s/%s", upper, rel);
+    DIR *d = opendir(path);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.' && (!e->d_name[1] || (e->d_name[1] == '.' && !e->d_name[2])))
+            continue;
+        snprintf(path, sizeof(path), "%s/%s/%s", upper, rel, e->d_name);
+        snprintf(low, sizeof(low), "/rom/%s/%s", rel, e->d_name);
+        if (lstat(path, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            snprintf(sub, sizeof(sub), "%s/%s", rel, e->d_name);
+            clean_system_dir(upper, sub);
+            continue;
         }
-        closedir(d);
+        int drop = lstat(low, &(struct stat){0}) == 0;
+        if (!drop && S_ISLNK(st.st_mode)) {
+            ssize_t n = readlink(path, target, sizeof(target) - 1);
+            if (n > 0) {
+                target[n] = 0;
+                drop = !link_target_exists(upper, rel, target);
+            }
+        }
+        if (!drop && S_ISCHR(st.st_mode) && st.st_rdev == 0) drop = 1;   /* lone whiteout */
+        if (drop && unlink(path) == 0) msg("removed", path, 0);
     }
+    closedir(d);
+}
+
+static void clean_system_dirs(const char *upper) {
+    static const char *const dirs[] = { "bin", "sbin", "usr/bin", "usr/sbin", "lib/modules" };
+    for (int i = 0; i < 5; i++)
+        clean_system_dir(upper, dirs[i]);
 }
 
 static void migrate_data(void) {
@@ -323,10 +331,13 @@ static void move_mount(const char *from, const char *to) {
 }
 
 /* the stick of USB_FLAG on /usb, through usb_storage.sh boot chrooted in /rom (its BusyBox,
- * modprobe and drivers): 0 when it is there, -1 when not */
+ * modprobe and drivers): 0 when it is there, -1 when not. The flash's /cache is bound there too:
+ * the drivers are a kernel module package in /cache/kernel6/pkg (docs/KERNEL_PACKAGES.md), and
+ * usb_storage.sh notes a missing package in /cache/kernel6 (usb-pkg-missing). */
 static int usb_storage(void) {
     static char *const env[] = { "PATH=/usr/sbin:/usr/bin:/sbin:/bin", NULL };
-    const char *binds[] = { "/proc", "/sys", "/dev" };
+    const char *binds[] = { "/proc", "/sys", "/dev", "/cache" };
+    enum { NBINDS = sizeof(binds) / sizeof(binds[0]) };
     char uuid[64] = "", dst[16];
     int st = -1, fd;
     pid_t pid;
@@ -339,7 +350,7 @@ static int usb_storage(void) {
     }
     uuid[strcspn(uuid, "\r\n")] = 0;
     if (!uuid[0]) return -1;
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < NBINDS; i++) {
         snprintf(dst, sizeof(dst), "/rom%s", binds[i]);
         if (mount(binds[i], dst, NULL, MS_BIND, NULL) != 0) msg("cannot bind", dst, errno);
     }
@@ -350,7 +361,7 @@ static int usb_storage(void) {
         _exit(127);
     }
     if (pid > 0) waitpid(pid, &st, 0);
-    for (int i = 2; i >= 0; i--) {
+    for (int i = NBINDS - 1; i >= 0; i--) {
         snprintf(dst, sizeof(dst), "/rom%s", binds[i]);
         umount2(dst, MNT_DETACH);
     }

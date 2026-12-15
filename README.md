@@ -35,24 +35,28 @@ Setting up Harmony-NG takes just a few minutes. Pre-built release bundles contai
 
 | Target | Installation Guide | Requirements |
 | :--- | :--- | :--- |
-| **Harmony Hub** | [**Harmony Hub Installation Guide**](docs/FIRST_INSTALL_HUB.md) | Harmony Hub (Standard `046D:C129` or Pro 2400 `046D:C132`), Micro-USB cable, PC (Windows, macOS, or Linux) with Python 3.13 or newer |
+| **Harmony Hub** | [**Harmony Hub Installation Guide**](docs/FIRST_INSTALL_HUB.md) | Standard Hub (`046D:C129`) + Micro-USB data cable, or Pro 2400 (supported & tested; PoE/RJ45 Ethernet, rooted over LAN via `tools/root_hub_lan.py`; USB port is power-only), PC (Windows, macOS, or Linux) with Python 3.13 or newer |
 | **Harmony Touchscreen Remotes** | [**Harmony Remote Installation Guide**](docs/FIRST_INSTALL_REMOTE.md) | Harmony Elite, 950, Ultimate or Pro 2400 Remote (Skin 116), Micro-USB cable, PC with Python 3.13 or newer *(tested on a Harmony Ultimate, 2013; Ultimate Home, Touch and Pro 2400 supported, untested on physical hardware)* |
 | **Harmony Companion & Smart Control** | [**RF Remotes Guide**](docs/REMOTE.md#harmony-companion--smart-control-screenless-remotes) | Harmony Companion or Smart Control remote; pairs directly over 2.4 GHz RF (no USB connection or rooting needed) |
 | **Android Companion App** | [Download APK from Releases](https://github.com/iranl/harmony-ng/releases) | Android phone or tablet (Android 6 or newer); with authentication on, the app keeps an access token, never your password ([details](docs/FIRST_INSTALL_HUB.md#5-accessing-the-web-console--android-app)) |
 | **Web UI** | Pre-installed on Hub at `http://<hub-ip>:8089` | Modern web browser |
-| **Ethernet Setup** | [**Ethernet & Network Guide**](docs/ETHERNET_AND_NETWORK_SETUP.md) | OTG Micro-USB Ethernet adapter (Standard Hub). Pro 2400: onboard RJ45/PoE on the stock kernel (Harmony-NG 3); on Linux 6.18 not yet confirmed ([#350](https://github.com/iranl/harmony-ng/issues/350)) |
+| **Ethernet Setup** | [**Ethernet & Network Guide**](docs/ETHERNET_AND_NETWORK_SETUP.md) | OTG Micro-USB Ethernet adapter (Standard Hub). Pro 2400: onboard RJ45/PoE supported on stock kernel and Linux 6.18 (`CONFIG_NET_DSA_TAG_AR9331`) |
 | **Plugins & Marketplace** | [**Plugin Architecture & Guide**](docs/PLUGINS.md) | Community plugins (Android TV, Samsung TV, LG webOS, Sony Bravia, Roku ECP, PS5 Wake, Switch 2 Wake, Wake-on-LAN) via 1-click marketplace |
 
 ### 3-Step Hub Setup Workflow
 
-1. **Step 1: Root Hub over USB HID** (Stock Hub only):
-   Connect the Hub to your PC via Micro-USB and run the automated root tool:
+1. **Step 1: Root Hub** (Standard Hub over USB HID; Pro 2400 over LAN):
+   Connect a Standard Hub to your PC via Micro-USB and run:
    ```bash
    python tools/root_hub_usb.py --wifi-ssid "YourNetworkName"   # asks for Wi-Fi password
    # Or if already connected to your network:
    python tools/root_hub_usb.py --hub-ip <YOUR_HUB_IP>
    ```
-   This verifies official firmware, saves `/cache` and `/data` as a tar in `backups/`, installs Dropbear SSH with an Ed25519 key, and enables permanent key-only SSH access.
+   On a **Harmony Pro 2400** (power-only USB, PoE/RJ45 Ethernet; supported and tested), factory-reset first and root over LAN instead:
+   ```bash
+   python tools/root_hub_lan.py <YOUR_HUB_IP>
+   ```
+   The USB tool (`root_hub_usb.py`) verifies official firmware, saves `/cache` and `/data` as a tar in `backups/`, installs Dropbear SSH with an Ed25519 key, and enables permanent SSH access. The LAN tool (`root_hub_lan.py`) installs Dropbear SSH with an Ed25519 key (session-only on Pro 2400 until `deploy_hub.py` or `install_kernel6.py` runs) and saves a partition backup; SSH runs key-only when a valid key is present, with Hub `unitid` password fallback when no key is set.
 
 2. **Step 2: Transition to Linux 6.18 LTS System**:
    Run the automated kernel 6 installer from your PC:
@@ -125,14 +129,14 @@ The table below details every major functional component for both the **Harmony 
 | **Cloud Dependency** | **100% Mandatory**: Requires Logitech AWS cloud servers for account authentication, provisioning, configuration sync, and unbricking. Bricked once servers go offline. | **No Cloud**: Fully autonomous local operation. No account, no cloud service and no telemetry. The Hub contacts an NTP server and, for updates, plugins and code databases, GitHub. |
 | **Kernel & Base OS** | **End-of-Life Linux 2.6.31 (2011)**: Ancient vendor kernel without Device Tree, monolithic Lua 5.1 runtime consuming 12–16 MB RAM and 15–30% CPU, guarded by aggressive watchdog (`/usr/bin/watchdog`). | **Modern Linux 6.18 LTS Kernel**: Custom AR9330 port with an own device tree on the upstream AR9331 description, kernel futexes, SquashFS XZ rootfs + writable overlay, single ~10 MB storage partition, and a daemon supervisor loop in `init.sh`. |
 | **Web & App Interface** | **Cloud-Mediated Mobile App**: iOS/Android app routes all initial discovery and setups through remote AWS endpoints. Local WebUI was completely removed in v4.x. | **Integrated Local WebUI & Android App**: Fast SPA served directly from Hub flash (gzip-compressed), with companion Capacitor Android app and live WebSocket streaming. Optional login with user accounts (admin/operator roles) and API tokens. |
-| **Networking & Wi-Fi** | **Wi-Fi 2.4 GHz Only (WPA2)**: Restricted to 802.11b/g/n wireless. Micro-USB port locked to device gadget mode (USB serial / HID). No Ethernet support. | **Dual Network (Wi-Fi + Ethernet) & WPA3**: WPA3-Personal (SAE) + WPA2 via upstream mac80211 and `wpa_supplicant 2.11`. Supports optional **USB Wi-Fi 5 (802.11ac / 5 GHz)** adapters (fixed list), with a return to the built-in radio when unplugged. Ethernet over a USB adapter on the Standard Hub (Device Tree EHCI USB host mode). Pro 2400 onboard Ethernet (`eth1`, PoE): stock kernel (Harmony-NG 3); on Linux 6.18 not yet confirmed ([#350](https://github.com/iranl/harmony-ng/issues/350)). Link-state failover and unified static IP handover. See [Ethernet & Network Setup Guide](docs/ETHERNET_AND_NETWORK_SETUP.md). |
+| **Networking & Wi-Fi** | **Wi-Fi 2.4 GHz Only (WPA2)**: Restricted to 802.11b/g/n wireless. Micro-USB port locked to device gadget mode (USB serial / HID). No Ethernet support. | **Dual Network (Wi-Fi + Ethernet) & WPA3**: WPA3-Personal (SAE) + WPA2 via upstream mac80211 and `wpa_supplicant 2.11`. Supports optional **USB Wi-Fi 5 (802.11ac / 5 GHz)** adapters (fixed list), with a return to the built-in radio when unplugged. Ethernet over a USB adapter on the Standard Hub (Device Tree EHCI USB host mode). Pro 2400 onboard Ethernet (`eth1`, PoE): supported on stock kernel and Linux 6.18 (`CONFIG_NET_DSA_TAG_AR9331`). Link-state failover and unified static IP handover. See [Ethernet & Network Setup Guide](docs/ETHERNET_AND_NETWORK_SETUP.md). |
 | **Ethernet Subsystem** | **Zero / Unsupported**: No Ethernet hardware on standard Hub; Pro 2400 locked to factory network configuration. | **Native In-Tree USB Host & Ethernet**: High-Speed (480 Mbps) USB 2.0 host controller probed natively via Device Tree on Linux 6.18 (retiring legacy `/dev/mem` `register_ehci` hacks). Upstream kernel drivers (Realtek RTL8152/8153, ASIX, CDC-Ethernet), no `eth_fix` needed. |
 | **IR Transmission** | **HAL Subsystem**: Closed-source `hal` binary driving proprietary I2S kernel driver, restricted to fixed cloud database code sets. | **Own I2S IR Engine**: Own kernel driver (`harmony_i2s.c`) and userspace engine (`ir_i2s.c` / `ir_encoder.c`). Supports raw Pronto hex, Harmony raw timings, NEC family, Sony, RC5, RC5x, Sharp, Samsung, Toshiba, GoVideo, Roku, Saitek, Cambridge, and Sky 28 Bit keycodes across Port 1, Port 2, or front blaster. Hardware learning receiver with one-shot and continuous capture modes. |
 | **Bluetooth Engine** | **BlueZ 4 Stack**: Legacy BlueZ daemon with heavy D-Bus overhead, prone to random disconnections and pairing drops. | **BlueKitchen BTstack**: Exclusive `HCI_CHANNEL_USER` socket access, persistent pairing table, media keys, and automatic reconnect scripts. |
 | **RF Remote Engine** | **Proprietary eQuad Protocol**: Managed by `hal_hub` via `/dev/rfspi`. Locked to stock remote pairings and cloud IDs. | **Own CC2544 Driver**: Direct `/dev/rfspi` SPI Report `0x12` & `0x20` framing with ACK tracking, dynamic pairing, instantaneous bidirectional synchronization across **6 RF remote slots** (touchscreen remotes, Companion, Smart Control), with MQTT event mirroring. |
 | **Activity Orchestration** | **Rigid Cloud Sequences**: Static power macros compiled in the cloud. Out-of-sync devices require stepping through mobile "Fix It" wizards. | **Stateful C Orchestrator**: `orchestrator.c` builds each switch from the leaving and entering activities, manages device interlocks, step queues, power delays, hold actions, and emits live WebSocket and MQTT progress feeds. |
 | **Smart Home & Automation** | **Cloud Skill & Deprecated XMPP**: Local XMPP blocked in firmware v4.15.206. Cloud skills face deprecation. | **Native Bidirectional MQTT**: Built-in MQTT client with Home Assistant MQTT Auto-Discovery (activity `select`, `sensor`, and `button` entities). Full REST & WebSocket API, mDNS discovery (`_harmony-ng._tcp`), and an optional Logitech protocol layer (port 8088 with SSDP). |
-| **C Library & Updates** | **uClibc 0.9.30.1**: Shared vendor C library; firmware updates from Logitech servers only. | **Shared C library**: the binaries link the root file system's shared uClibc-ng (1.0.24, Bootlin 2017.05 toolchain) instead of each carrying a static copy; BusyBox 1.36.1 in the root file system; Ed25519-signed OTA updates (stable and beta; nightly, pull request and branch builds signed with a development key). |
+| **C Library & Updates** | **uClibc 0.9.30.1**: Shared vendor C library; firmware updates from Logitech servers only. | **Shared C library**: the binaries link the root file system's shared uClibc-ng (1.0.59, Bootlin 2026.08-1 toolchain) instead of each carrying a static copy; BusyBox 1.36.1 in the root file system; Ed25519-signed OTA updates (stable and beta; nightly, pull request and branch builds signed with a development key). |
 | **Storage & Recovery** | **Flash Wear & Brick Risk**: Split 5MB `/data` and 5MB `/cache` partitions prone to exhaustion. Unmonitored writes to JFFS2 flash. | **Merged Partition, Optional USB Stick, Recovery**: Single merged ~10 MB storage partition. Runtime logs/PIDs in tmpfs. Optionally the Hub moves its data and cache to a USB stick (see below). Emergency mode (Wi-Fi and SSH only) after more than 5 failed boots, a fallback boot of the 6.18 system, factory reset with the Pair button held 5 s at boot, and the hardware watchdog. |
 | **Extensibility & Plugins** | **Zero / Closed**: No plugin or custom driver support. Restricted to stock cloud code sets. | **Plugin System & 1-Click Marketplace**: Supervised community micro-daemons (TV remotes, Roku ECP, PS5 and Switch 2 wake, Wake-on-LAN) run directly on the Hub with zero flash wear (UNIX domain socket IPC) and custom catalog support. See [Plugin Guide](docs/PLUGINS.md). |
 
@@ -157,25 +161,25 @@ Harmony-NG 4.0.0 completely replaces the 15-year-old vendor Linux 2.6.31 kernel 
   - `harmony_cc2544.c`: Dedicated SPI driver for the Texas Instruments CC2544 2.4 GHz RF transceiver, implementing Report `0x12` and Report `0x20` protocol framing with hardware interrupt handling.
   - `harmony_i2s.c`: DMA-driven I2S infrared transmitter and receiver replacing the proprietary vendor `ath_i2s`.
   - `harmony_pimento.c`: Front-panel multi-color LED and pairing button handler.
-- **Kernel Patches**: the kernel carries four own patches (`build/kernel6/patches/`).
+- **Kernel Patches**: the kernel carries six own patches (`build/kernel6/patches/`).
 - **Flash Repartitioning & SquashFS Overlay**: Merges the legacy split 5MB `/data` and 5MB `/cache` partitions into a unified **~10 MB JFFS2 writable partition**, mounted as an overlay on top of an XZ-compressed SquashFS root filesystem.
 - **Kernel Futex Support**: True kernel-level fast userspace mutexes (`futex`), enabling zero-CPU condition waits (`cond_timedwait`) and thread synchronization without busy-polling.
 
 ### 2. Modern Wireless Stack, WPA3 & USB Wi-Fi 5
 - **Upstream mac80211 & wpa_supplicant 2.11**: Replaces ancient vendor wireless drivers with modern upstream mac80211 cipher acceleration and `nl80211` driver interfaces.
 - **WPA3-Personal (SAE) Support**: Connects securely to modern WPA3-Personal networks as well as mixed WPA2/WPA3 networks.
-- **USB Wi-Fi 5 Adapter (optional)**: with the switch on (web UI, **Network** page), a supported adapter (MT7610U, MT7612U, RTL8811AU/8812AU/8821AU/8811CU/8821CU/8812BU/8822BU) plugged in at boot becomes the Hub's Wi-Fi, with 5 GHz. The adapter is looked for only at boot. The USB port then stays in host mode: no Wi-Fi setup over USB and no USB network, and an Ethernet adapter or USB stick needs a USB hub.
+- **USB Wi-Fi 5 Adapter (optional)**: with the switch on (web UI, **Network** page), a supported adapter (MT7610U, MT7612U, RTL8811AU/8812AU/8821AU/8811CU/8821CU/8812BU/8822BU) plugged in at boot becomes the Hub's Wi-Fi, with 5 GHz. The adapter is looked for only at boot. Its drivers and firmware are a package the Hub downloads from its update source by itself when the switch is turned on, and updates keep ([KERNEL_PACKAGES.md](docs/KERNEL_PACKAGES.md)). The USB port then stays in host mode: no Wi-Fi setup over USB and no USB network, and an Ethernet adapter or USB stick needs a USB hub.
 - **Fallback Networks**: the Hub keeps a prioritized list of stored networks. If the adapter is unplugged, the Hub goes back to its built-in 2.4 GHz radio within seconds (the Wi-Fi link is down while the drivers swap), on the networks it has stored. With the adapter in, the built-in radio is not loaded.
 - **Offline Wi-Fi Setup over USB**: If the Hub is moved to a new network and cannot connect, connect it to a computer over USB, start the Hub there, and set Wi-Fi with `python tools/set_wifi_usb.py --ssid "YourSSID"` (git checkout; from the release bundle: `python tools/root_hub_usb.py --skip-fw-check --wifi-only --no-reboot --wifi-ssid "YourSSID"`). Not available with the USB Wi-Fi adapter or USB storage on.
 
 ### 3. Native Ethernet & Device Tree USB EHCI
 - **Device Tree USB EHCI Host Controller**: In Linux 6.18, USB 2.0 High-Speed (480 Mbps) host mode is probed natively via Device Tree. This completely retires the legacy Linux 2.6.31 runtime `/dev/mem` syscall table patch (`register_ehci`).
 - **Upstream USB Ethernet Drivers**: Upstream kernel drivers (Realtek RTL8152/8153, ASIX AX88772/AX88179, CDC-Ethernet), no `eth_fix` needed (see the [Ethernet guide](docs/ETHERNET_AND_NETWORK_SETUP.md) for which adapters are tested on Linux 6.18). This retires the legacy `eth_fix` ioctl tool and eliminates all out-of-tree binary `.ko` modules.
-- **Hardware Link Failover**: When Ethernet is plugged in, default routes and subnet traffic switch immediately to the wired link (`eth2` on Standard Hub; `eth1` on Pro 2400, not yet confirmed on Linux 6.18, [#350](https://github.com/iranl/harmony-ng/issues/350)). If unplugged, the network subsystem seamlessly falls back to Wi-Fi (`ath0`).
+- **Hardware Link Failover**: When Ethernet is plugged in, default routes and subnet traffic switch immediately to the wired link (`eth2` on Standard Hub; `eth1` on Pro 2400). If unplugged, the network subsystem seamlessly falls back to Wi-Fi (`ath0`).
 - **Unified Static IP Handover**: With static IP configuration, Ethernet and Wi-Fi share the identical IP address. Immediate Gratuitous ARP announcement (`arping -U -A`) ensures zero dropped TCP sessions or Home Assistant disconnections during cable pull.
 
 ### 4. Shared C Library
-- **Shared uClibc-ng**: the binaries link the root file system's shared uClibc-ng 1.0.24 (Bootlin 2017.05 toolchain) instead of each carrying a static copy, saving flash and RAM. See [Building from Source](#building-from-source) for the resolver advisories of that version.
+- **Shared uClibc-ng**: the binaries link the root file system's shared uClibc-ng 1.0.59 (Bootlin 2026.08-1 toolchain, 64-bit `time_t`) instead of each carrying a static copy, saving flash and RAM. See [Building from Source](#building-from-source) for the toolchain details.
 - **BusyBox 1.36.1** in the root file system (`/bin/busybox`, applet list pruned; `/cache/bin/busybox` links to it).
 
 ### 5. Multi-Remote Management (6 RF Slots)
@@ -187,11 +191,12 @@ Harmony-NG 4.0.0 completely replaces the 15-year-old vendor Linux 2.6.31 kernel 
 
 ### 6. Data on a USB Stick (optional)
 - From the web UI the Hub can move its data and cache to a USB stick (OTG cable). **The stick is erased and formatted (ext4).** The flash then takes almost no writes.
+- The USB storage drivers (with `mke2fs`) are a package the Hub downloads from its update source by itself at the set-up ([KERNEL_PACKAGES.md](docs/KERNEL_PACKAGES.md)); updates keep it.
 - The stick must stay plugged in: without it the Hub starts in rescue mode. While it is in use the USB port is a host: no Wi-Fi setup over USB, and a USB Ethernet adapter needs a USB hub.
 - Turning it off goes back to the flash as it was at the set-up: what changed on the stick since is not on it.
 
 ### 7. Memory on 32 MB and 64 MB Hubs
-- The 6.18 system starts a zram swap as a safety margin for peaks; its state shows in the web UI. Whether it fits a 32 MB Hub has not been measured yet (see [FIRST_INSTALL_HUB.md](docs/FIRST_INSTALL_HUB.md)).
+- The 6.18 system works on both 32 MB and 64 MB hubs. Both start a zram swap as a safety margin for peaks; its state shows in the web UI.
 
 ---
 
@@ -349,19 +354,22 @@ Harmony-NG supports all major Logitech Harmony physical remotes:
 
 ## Building from Source
 
-Building requires Linux (or WSL2) and two Bootlin toolchains extracted into `build/toolchains/` (the build scripts pick the first `*--uclibc--stable*` folder they find there). CI and the release use exactly these files and check them:
+Building requires Linux (or WSL2) and the Bootlin toolchains below, extracted into `build/toolchains/`. The build scripts take only the folder of the version they are set to (`TOOLCHAIN_VER`, default `2026.08-1`; `2017.05` extracts to the unversioned `mips32--uclibc--stable`) and stop when it is missing: no other folder and no glibc compiler is used instead. CI and the release use exactly these files and check them:
 
 | Toolchain | URL | SHA-256 |
 |---|---|---|
-| Hub, MIPS32 big-endian | `https://toolchains.bootlin.com/downloads/releases/toolchains/mips32/tarballs/mips32--uclibc--stable-2017.05-toolchains-1-1.tar.bz2` | `a75aeb0f82eaeaf1989a7dfdf80219486b5ed1470c29c6f253fbcf824922c29f` |
-| Remote, ARMv5 EABI | `https://toolchains.bootlin.com/downloads/releases/toolchains/armv5-eabi/tarballs/armv5-eabi--uclibc--stable-2017.05-toolchains-1-1.tar.bz2` | `9afe6d92b2fdb5eee75c90f776374d19aa1203d5679651b289a4030dc9982036` |
+| Hub, MIPS32 big-endian | `https://toolchains.bootlin.com/downloads/releases/toolchains/mips32/tarballs/mips32--uclibc--stable-2026.08-1.tar.xz` | `bc4529aec62251d2dc59215944354b571dd8a66c4cfb17a552663f50a6d9e290` |
+| Remote, ARMv5 EABI | `https://toolchains.bootlin.com/downloads/releases/toolchains/armv5-eabi/tarballs/armv5-eabi--uclibc--stable-2026.08-1.tar.xz` | `2e78440c4b37a9c84d6165f12fd2525e72bf88c32445e1c3400d1e01384c92ce` |
+| Rescue `hub_util` (stock 2.6.31 Hubs), MIPS32 | `https://toolchains.bootlin.com/downloads/releases/toolchains/mips32/tarballs/mips32--uclibc--stable-2017.05-toolchains-1-1.tar.bz2` | `a75aeb0f82eaeaf1989a7dfdf80219486b5ed1470c29c6f253fbcf824922c29f` |
 
-Both are Buildroot 2017.05 with gcc 5.4.0 and uClibc-ng 1.0.24. The Hub binaries link it as a shared library from the root file system; the remote binaries and the rescue `hub_util` carry a static copy. Later uClibc-ng releases fixed resolver flaws listed in public advisories for 1.0.24 (among them CVE-2021-43523 and CVE-2022-30295); the Hub resolves the MQTT broker and NTP server names with it. A newer toolchain has to keep kernel headers old enough for the remote (2.6.37). The binaries kept in the repository (SSH servers) are listed in `tools/bin/README.md`.
+Both are Bootlin 2026.08-1 with gcc 15.3.0, Linux 5.10.269 headers, and uClibc-ng 1.0.59 (with 64-bit `time_t`). Hub binaries link dynamically against the Linux 6.18 rootfs's shared `uClibc-ng 1.0.59`, and so do the remote's root file system (BusyBox, dropbear: `LINK=shared build/build_busybox.sh arm`, `build/build_minimal_dropbear.sh arm`, then `build/build_rootfs6_remote.sh`) and the shared-library `remote_ui` of the RF update; the static `remote_ui` stays for remotes without that library (with `hub_util` linked statically so pre-reboot OTA works on older `1.0.24` rootfs images). For static tools targeting stock Linux 2.6.31 Hubs (`TOOLCHAIN_VER=2017.05`), the legacy Bootlin 2017.05 MIPS toolchain of the table is used. `build/compile_all.sh` writes the platform of what it built (`build/output/platform`, `v4-time64` for uClibc-ng 1.0.59) from the toolchain's C library; the publish scripts put it in the signed manifest, where every Hub of the other platform refuses it. The binaries kept in the repository (SSH servers) are listed in `tools/bin/README.md`.
 
-The Linux 6.18 kernel and root file system also need on the build host: `mips-linux-gnu-gcc` (gcc-mips-linux-gnu), flex, bison, bc, xz, `mkimage` (u-boot-tools) and `mksquashfs` (squashfs-tools), plus the kernel tarball at `~/kbuild6/linux-6.18.65.tar.xz` (or `KERNEL_TARBALL=`), which `build_kernel6.sh` does not download. Build in this order (the one of `build/ci_build_all.sh`):
+The Linux 6.18 kernel and root file system also need on the build host: `mips-linux-gnu-gcc` (gcc-mips-linux-gnu), flex, bison, bc, xz, `mkimage` (u-boot-tools), `mksquashfs` (squashfs-tools) and `depmod` (kmod; `HOST_DEPMOD=` names one that is not at `/sbin/depmod`), plus the kernel tarball at `~/kbuild6/linux-6.18.65.tar.xz` (or `KERNEL_TARBALL=`), which `build_kernel6.sh` does not download. Build in this order (the one of `build/ci_build_all.sh`):
 
 ```bash
-# 1. Remote binaries (ARM): remote_ui, remote_sync, the themes and remote_ui.ota.gz
+# 1. Remote binaries (ARM): remote_ui, remote_sync, the themes and remote_ui.ota.gz, plus the
+#    shared-library builds (remote/bin/shared) and remote_ui-shared.ota.gz, which the Hub sends to
+#    remotes whose Linux 6.18 root file system has the C library
 ./build/compile_all.sh remote
 
 # 2. Hub binaries (MIPS32 big-endian): hub_util, hub_daemon, hub_fetch, hub_rf and hub_btstack.
@@ -369,16 +377,18 @@ The Linux 6.18 kernel and root file system also need on the build host: `mips-li
 #    hub_btstack fetches the pinned BTstack commit with git (network needed once).
 ./build/compile_all.sh all
 
-# 3. The static hub_util that tools/install_kernel6.py needs
-LINK=static ./build/compile_all.sh util
+# 3. The static hub_util that tools/install_kernel6.py needs (it runs on the stock 2.6.31 kernel
+#    too: the 2017.05 toolchain, 32-bit time)
+LINK=static TOOLCHAIN_VER=2017.05 ./build/compile_all.sh util
 
 # 4. The parts of the root file system, then the kernel and the root file system images
 ./build/build_busybox.sh mips && ./build/build_minimal_dropbear.sh && bash build/build_wpa_supplicant.sh
 bash build/build_bluez_tools.sh && bash build/build_e2fsprogs.sh
 bash build/build_kernel6.sh && bash build/build_rootfs6.sh
 
-# 5. The web UI into payload/www, gzipped as the Hub serves it
-#    (legacy = android-app/, the default; new = frontend/; run "npm install" in that folder first)
+# 5. The web UI into payload/www and the new app (app/ui, served at /app/) into payload/www/app,
+#    gzipped as the Hub serves them (legacy = android-app/, the default; new = frontend/). The
+#    packages are installed when missing (npm ci; the new app needs Node ^22.22.2, ^24.15.0 or >=26)
 python3 build/build_webui.py --ui legacy
 ```
 

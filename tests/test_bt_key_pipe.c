@@ -142,6 +142,8 @@ void gap_set_local_name(const char *name) { UNUSED(name); }
 void gap_set_class_of_device(uint32_t cod) { UNUSED(cod); }
 void gap_stop_scan(void) {}
 void hid_device_disconnect(uint16_t cid) { UNUSED(cid); }
+/* bt_pairing.c's: marks the close as the Hub's (device state, docs/API.md 13.2) */
+void host_close_by_hub(host_conn_t *h) { if (h && h->hid_cid) hid_device_disconnect(h->hid_cid); }
 void log_msg(const char *msg) { UNUSED(msg); }
 void update_status(const char *state) { UNUSED(state); }
 void update_bthid_status(void) {}
@@ -238,6 +240,7 @@ void bt_pin_pairing_end(void) {}
 #include "../payload/source/hub_btstack/bt_ps3.c"
 #include "../payload/source/hub_btstack/bt_pages.c"
 #include "../payload/source/hub_btstack/bt_cmd.c"
+#include "../payload/source/hub_btstack/bt_reply.c"
 
 static int s_fail;
 #define CHECK(cond, ...) do { if (!(cond)) { printf("[-] FAIL: " __VA_ARGS__); printf("\n"); s_fail = 1; } } while (0)

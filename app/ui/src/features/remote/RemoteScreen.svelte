@@ -1,0 +1,182 @@
+<script lang="ts">
+  import hubIcon from '@phosphor-icons/core/assets/regular/wifi-slash.svg?raw';
+  import Button from '../../lib/components/Button.svelte';
+  import EmptyState from '../../lib/components/EmptyState.svelte';
+  import Icon from '../../lib/components/Icon.svelte';
+  import IconTile from '../../lib/components/IconTile.svelte';
+  import ListGroup from '../../lib/components/ListGroup.svelte';
+  import ListRow from '../../lib/components/ListRow.svelte';
+  import ScreenTitle from '../../lib/components/ScreenTitle.svelte';
+  import { t } from '../../lib/i18n/index.svelte';
+  import { activityIconPaths } from '../../lib/icons/item-icons';
+  import { phosphorPaths } from '../../lib/icons/phosphor';
+  import {
+    getActivityControl,
+    type ActivityControl,
+  } from '../../lib/services/activity-control.svelte';
+  import { appHubHttp, appHubs, appInventory, appSession } from '../../lib/services/app-hub';
+  import type { HubHttpClient } from '../../lib/services/http';
+  import type { InventoryStore } from '../../lib/services/inventory.svelte';
+  import { servedByHub } from '../../lib/services/platform';
+  import type { Activity } from '../../lib/services/types';
+  import InventoryGate from '../devices/InventoryGate.svelte';
+  import FailureCard from './FailureCard.svelte';
+  import { transitionTitle } from './transition';
+  import RunningRemote from './RunningRemote.svelte';
+  import TransitionCard from './TransitionCard.svelte';
+
+  interface Props {
+    control?: ActivityControl;
+    inventory?: Pick<InventoryStore, 'devices' | 'error' | 'device' | 'follow' | 'load'>;
+    /** Creating an activity is for admins (docs/API.md 11.5). */
+    admin?: boolean;
+    /** No Hub to talk to: a wrapped app before the user added one (docs/UI_DESIGN.md 7.7). */
+    noHub?: boolean;
+    /** The running remote reads its layout and sends its keys with it. */
+    http?: Pick<HubHttpClient, 'get' | 'post'>;
+  }
+
+  let {
+    control = getActivityControl(),
+    inventory = appInventory(),
+    admin = appSession().role === 'admin',
+    noHub = !servedByHub() && appHubs().activeId === null,
+    http = appHubHttp,
+  }: Props = $props();
+
+  const noHubPaths = phosphorPaths(hubIcon);
+
+  // The devices line of each card; read again when the devices change on the Hub. The screen
+  // follows the inventory it opened with: the shell never passes another one. With no Hub there
+  // is nothing to read, and the bundle's own origin would answer with an error.
+  // svelte-ignore state_referenced_locally
+  if (!noHub) inventory.follow();
+
+  function devicesLine(activity: Activity): string | undefined {
+    const names = activity.deviceIds.flatMap((id) => inventory.device(id)?.name ?? []);
+    return names.length > 0 ? names.join(', ') : undefined;
+  }
+</script>
+
+{#if noHub}
+  <ScreenTitle title={t('nav.remote')} />
+  <EmptyState message={t('remote.no_hub')} action={manageHubs}>
+    {#snippet icon()}<Icon paths={noHubPaths} />{/snippet}
+  </EmptyState>
+{:else if control.activities === null}
+  <ScreenTitle title={t('nav.remote')} />
+  {#if control.hub.connection === 'unreachable'}
+    <p class="note">{t('remote.unreachable')}</p>
+  {:else if control.loadError !== null}
+    <!-- The Hub answers but its list could not be read: the socket will not bring it. -->
+    <p class="note" role="alert">{t('remote.load_failed', { error: control.loadError })}</p>
+    <div>
+      <Button variant="tonal" onclick={() => void control.load()}>{t('actions.retry')}</Button>
+    </div>
+  {:else}
+    <p class="note" role="status">{t('app.loading')}</p>
+  {/if}
+{:else if control.transitioning}
+  <div class="state">
+    <ScreenTitle title={transitionTitle(control)} />
+    <TransitionCard {control} detailed />
+  </div>
+{:else if control.phase === 'running'}
+  {@const running = control.running}
+  {#if running}
+    <InventoryGate {inventory}>
+      <!-- Another activity gets a remote of its own: its keys, its layout, its send log. -->
+      {#key running.id}
+        <RunningRemote
+          {control}
+          activity={running}
+          inventory={inventory.devices ?? []}
+          {devicesLine}
+          notice={failure}
+          {http}
+        />
+      {/key}
+    </InventoryGate>
+  {:else}
+    <!-- An activity the list does not have yet (created elsewhere, read again on its way). -->
+    <div class="state">
+      <ScreenTitle
+        title={control.currentId ?? ''}
+        status="live"
+        statusLabel={t('remote.running')}
+      />
+      {@render failure()}
+    </div>
+  {/if}
+{:else}
+  {@const unknown = control.phase === 'unknown'}
+  <div class="state">
+    <ScreenTitle
+      title={t(unknown ? 'remote.unknown_title' : 'remote.off_title')}
+      subtitle={t(unknown ? 'remote.unknown_subtitle' : 'remote.off_subtitle')}
+    />
+    {@render failure()}
+    <!-- An empty Hub offers one step at a time: a device, then an activity (UI_DESIGN.md 7.7). -->
+    {#if control.activities.length === 0 && inventory.devices === null && inventory.error === null}
+      <!-- Which step comes first is not known until the devices are read. -->
+      <p class="note" role="status">{t('app.loading')}</p>
+    {:else if control.activities.length === 0 && inventory.devices?.length === 0}
+      <EmptyState message={t('remote.no_devices')} action={admin ? addDevice : undefined} />
+    {:else if control.activities.length === 0}
+      <EmptyState message={t('remote.no_activities')} action={admin ? createActivity : undefined} />
+    {:else}
+      <ListGroup label={t('nav.activities')}>
+        {#each control.activities as activity (activity.id)}
+          <ListRow
+            title={activity.name}
+            subtitle={devicesLine(activity)}
+            disabled={unknown}
+            onclick={() => void control.startActivity(activity.id)}
+          >
+            {#snippet leading()}
+              <IconTile>
+                {#snippet icon()}<Icon paths={activityIconPaths(activity)} />{/snippet}
+              </IconTile>
+            {/snippet}
+          </ListRow>
+        {/each}
+      </ListGroup>
+    {/if}
+  </div>
+{/if}
+
+<!-- A failed power off shows on the off screen, a failed start on the running one. -->
+{#snippet failure()}
+  {#if control.failure}
+    <FailureCard {control} failure={control.failure} canRepair={admin} />
+  {/if}
+{/snippet}
+
+{#snippet manageHubs()}
+  <Button href="#/settings/hubs">{t('remote.manage_hubs')}</Button>
+{/snippet}
+
+{#snippet addDevice()}
+  <Button href="#/devices">{t('remote.add_first_device')}</Button>
+{/snippet}
+
+{#snippet createActivity()}
+  <Button href="#/activities">{t('remote.create_activity')}</Button>
+{/snippet}
+
+<style>
+  /* The Remote route is wide for the running remote; its lists keep to 720 px. */
+  .state {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-5);
+    max-width: 720px;
+    margin-inline: auto;
+  }
+
+  .note {
+    margin: 0;
+    color: var(--text-variant);
+    font-size: var(--size-body);
+  }
+</style>

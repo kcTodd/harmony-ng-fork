@@ -7,6 +7,7 @@
 #include "hub_ws.h"
 #include "orchestrator.h"
 #include "hw_action.h"
+#include "hw_macro.h"
 #include "http_auth.h"
 #include "config_store.h"
 #include "hub_events.h"
@@ -18,6 +19,8 @@
 #include "hub_info.h"
 #include "bt_common.h"
 #include "remote_slots.h"
+#include "device_state.h"
+#include "ha_bridge.h"
 #include <pthread.h>
 
 #include <stdio.h>
@@ -318,6 +321,22 @@ static cJSON *ack_with(const cJSON *req, const char *action, int code, const cJS
     return r;
 }
 
+/* An ack carrying every field of a REST answer, a refusal's too (its last_seq, last_session or
+ * retry_after): ack_with() keeps only the error of a refusal */
+static cJSON *ack_all(const cJSON *req, const char *action, int code, const cJSON *rest) {
+    int ok = (code >= 200 && code < 300);
+    const cJSON *e = rest ? cJSON_GetObjectItemCaseSensitive(rest, "error") : NULL;
+    cJSON *r = ack(req, action, ok, code, cJSON_IsString(e) ? e->valuestring : NULL);
+    if (!r || !rest) return r;
+    const cJSON *it;
+    cJSON_ArrayForEach(it, rest) {
+        if (!it->string || strcmp(it->string, "ok") == 0 || strcmp(it->string, "success") == 0) continue;
+        if (cJSON_GetObjectItemCaseSensitive(r, it->string)) continue;
+        cJSON_AddItemToObject(r, it->string, cJSON_Duplicate(it, 1));
+    }
+    return r;
+}
+
 /* update_check: the check, then the GET /api/update-status fields (spec 5.3) */
 static cJSON *update_check_reply(const cJSON *req) {
     cJSON *chk = ota_update_check(req);
@@ -417,6 +436,7 @@ cJSON *hub_cmd_execute_from(const cJSON *req, int role, int origin) {
         else if (strcmp(action, "update_channel") == 0) rest_path = "/api/update-channel";
         else if (strcmp(action, "activity_help") == 0) rest_path = "/api/activity/help";
         else if (strcmp(action, "activity_help_answer") == 0) rest_path = "/api/activity/help/answer";
+        else if (strcmp(action, "device_state") == 0) rest_path = "/api/device-state"; /* admin only */
         if (rest_path && !http_auth_is_user_role_permitted("POST", rest_path)) {
             return ack(req, action, 0, 403, "Forbidden: Admin access required");
         }
@@ -454,6 +474,14 @@ cJSON *hub_cmd_execute_from(const cJSON *req, int role, int origin) {
         if (id && id[0]) cJSON_AddStringToObject(snap, "id", id);
         return snap;
     }
+    if (strcmp(action, "device_state") == 0) {
+        /* a device state report (docs/API.md 13.4): the request is the report object itself */
+        cJSON *ans = NULL;
+        int code = device_state_report(req, origin, &ans);
+        cJSON *r = ack_all(req, action, code, ans);
+        cJSON_Delete(ans);
+        return r;
+    }
     if (strcmp(action, "send_command") == 0 || strcmp(action, "ir_send") == 0) {
         char dev_buf[64] = {0};
         const cJSON *dev_j = cJSON_GetObjectItemCaseSensitive(req, "deviceId");
@@ -481,6 +509,13 @@ cJSON *hub_cmd_execute_from(const cJSON *req, int role, int origin) {
                 }
             }
         }
+        const char *req_cmd_id = json_str(req, "commandId", NULL, NULL);
+        const char *req_tr = json_str(req, "transport", NULL, NULL);
+        const char *req_plug = json_str(req, "plugin", NULL, NULL);
+        if (cmd_count == 0 && req_cmd_id && req_cmd_id[0]) {
+            cmd_list[0][0] = '\0';
+            cmd_count = 1;
+        }
         if (!dev_buf[0] || cmd_count == 0) return ack(req, action, 0, 400, "deviceId and command required");
         int btn_action = btn_action_from(json_str(req, "cmdAction", "status", "action_type"));
         if (btn_action == HW_BTN_ACTION_TAP) btn_action = btn_action_from(json_str(req, "btnAction", NULL, NULL));
@@ -503,11 +538,19 @@ cJSON *hub_cmd_execute_from(const cJSON *req, int role, int origin) {
         if (j_val && (cmd_count != 1 || num_repeats > 1 || hold_secs > 0.0))
             return ack(req, action, 0, 400, "value takes a single command");
 
+        int is_live = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(req, "live"));
         if (cmd_count == 1 && num_repeats <= 1 && hold_secs <= 0.0 && (j_val || !hub_mqtt_queue_busy())) {
             /* "live": true, a person's press (a remote view): sent like POST /api/ir-send with live */
-            g_live_remote_key = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(req, "live"));
-            int rc = j_val ? hw_device_command_send_value(dev_buf, 0, cmd_list[0], btn_action, j_val->valueint)
-                           : hw_device_command_send_action(dev_buf, 0, cmd_list[0], btn_action);
+            g_live_remote_key = is_live;
+            int rc = is_live
+                ? hw_device_command_send_ref(dev_buf, 0, req_cmd_id,
+                                             cmd_list[0][0] ? cmd_list[0] : NULL,
+                                             req_tr, req_plug,
+                                             btn_action, j_val ? j_val->valueint : HW_VALUE_NONE)
+                : hw_device_command_send_api_ref(dev_buf, 0, req_cmd_id,
+                                                 cmd_list[0][0] ? cmd_list[0] : NULL,
+                                                 req_tr, req_plug,
+                                                 btn_action, j_val ? j_val->valueint : HW_VALUE_NONE);
             g_live_remote_key = 0;
             if (rc == -5) return ack(req, action, 0, 404, "Device not found");
             if (rc == -6) return ack(req, action, 0, 404, "Command not found");
@@ -515,19 +558,26 @@ cJSON *hub_cmd_execute_from(const cJSON *req, int role, int origin) {
             if (rc == HW_ERR_VALUE_MISSING) return ack(req, action, 0, 400, "value required (the command has a range)");
             if (rc == HW_ERR_QUEUE_FULL) return ack(req, action, 0, 503, "send queue full");
             if (rc == HW_ERR_TRANSPORT_OFF) return ack(req, action, 0, 409, "the command's transport is not on the device's list");
+            if (rc == HW_ERR_AMBIGUOUS_CMD) return ack(req, action, 0, 409, "Multiple commands match that name; specify commandId or transport");
+            if (rc == HW_ERR_HA_BY_NAME) return ack(req, action, 0, 400, "address Home Assistant devices by id");
+            if (rc == HW_ERR_HA_NOT_EXPORTED) return ack(req, action, 0, 409, HW_ERR_HA_NOT_EXPORTED_TEXT);
+            if (rc == HW_ERR_HA_NOT_SENT) return ack(req, action, 0, 409, HW_ERR_HA_NOT_SENT_TEXT);
             return (rc == 0) ? ack(req, action, 1, 200, NULL) : ack(req, action, 0, 500, "IR transmit failed");
         }
         /* queued commands carry no value: a ranged plugin command among them is refused now,
          * not acked and dropped later with a log line */
         for (int ci = 0; ci < cmd_count; ci++) {
-            if (hw_device_command_needs_value(dev_buf, 0, cmd_list[ci]))
+            if (hw_device_command_needs_value_ref(dev_buf, 0, req_cmd_id, cmd_list[ci], req_tr, req_plug))
                 return ack(req, action, 0, 400, "value required (the command has a range)");
         }
         int waiting = hub_mqtt_queue_busy();
-        int rc = hub_mqtt_queue_commands(dev_buf, 0, cmd_list, cmd_count, num_repeats, btn_action, delay_secs, hold_secs);
+        int live_single = is_live && cmd_count == 1 && num_repeats <= 1 && hold_secs <= 0.0;
+        int rc = hub_mqtt_queue_commands_ref(dev_buf, 0, cmd_list, cmd_count, req_cmd_id, req_tr, req_plug,
+                                             num_repeats, btn_action, delay_secs, hold_secs, live_single);
         if (rc == -5) return ack(req, action, 0, 404, "Device not found");
         if (rc == -6) return ack(req, action, 0, 404, "Command not found");
         if (rc == -7) return ack(req, action, 0, 409, "the command's transport is not on the device's list");
+        if (rc == -8) return ack(req, action, 0, 409, "Multiple commands match that name; specify commandId or transport");
         if (rc == -2) return ack(req, action, 0, 409, "Command queue full");
         if (rc == -3) return ack(req, action, 0, 400, "Command sequence too long (more than 300 s)");
         if (rc != 0) return ack(req, action, 0, 500, "Failed to queue command sequence");
@@ -563,6 +613,7 @@ cJSON *hub_cmd_execute_from(const cJSON *req, int role, int origin) {
         strcmp(action, "cancel_commands") == 0) {
         /* cancel_activity stops the command jobs too: nothing else could stop a long one */
         if (strcmp(action, "cancel_commands") != 0) orch_cancel();
+        hw_macro_cancel_all();
         int dropped = hub_mqtt_queue_clear();
         cJSON *r = ack(req, action, 1, 200, NULL);
         if (r) cJSON_AddNumberToObject(r, "commandsCancelled", dropped);
@@ -763,6 +814,12 @@ cJSON *hub_cmd_execute_from(const cJSON *req, int role, int origin) {
         cJSON *r = ack_with(req, action, code, rest);
         cJSON_Delete(rest);
         return r;
+    }
+    /* The Home Assistant bridge's catalog (API.md 12.2): WebSocket only, never MQTT. Applied on
+     * a thread of its own; the ack comes from ha_bridge_tick() once applied. */
+    if (strcmp(action, "ha_catalog") == 0 && origin >= 0) {
+        int may = role == (int)ROLE_ADMIN && (ws_client_flags(origin) & WS_FLAG_ADMIN_TOKEN);
+        return ha_bridge_catalog(req, origin, ws_client_gen(origin), may);
     }
     return ack(req, action[0] ? action : "unknown", 0, 400, "unknown action");
 }

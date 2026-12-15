@@ -11,6 +11,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/reboot.h>
+#include <sys/utsname.h>
 
 static void set_touch_enabled(bool enable) {
     g_touch_enabled = enable;
@@ -70,6 +71,18 @@ static void execute_remote_factory_reset(void) {
         render_screen();
         return;
     }
+    /* On the Linux 6.18 system the reset first writes the stock kernel back; without that kept
+     * copy the script refuses. Check before stopping the runtime, so a refusal does not leave the
+     * remote with no UI (remote_ui is about to exit and the watchdog is killed too). */
+    struct utsname u;
+    /* the same check as the script: the copy must match its checksum, not only exist */
+    if (uname(&u) == 0 && strncmp(u.release, "2.6.37", 6) != 0 &&
+        system("K=/mnt/data/kernel6; s=$(cat $K/stock.uImage.md5 2>/dev/null); "
+               "[ -n \"$s\" ] && [ \"$(md5sum < $K/stock.uImage 2>/dev/null | cut -d' ' -f1)\" = \"$s\" ]") != 0) {
+        show_notice("No stock kernel copy: roll back first", 4000);
+        render_screen();
+        return;
+    }
     show_notice("Restoring stock & rebooting...", 6000);
     render_screen();
     system("if [ -x /data/init.sh ]; then /data/init.sh stop 2>/dev/null || true; fi; "
@@ -116,6 +129,10 @@ void execute_settings_action(int idx) {
                 pthread_mutex_unlock(&g_render_mutex);
                 save_settings_conf();
                 break;
+            case 4:
+                g_numpad_enabled = !g_numpad_enabled;
+                save_settings_conf();
+                break;
             default: break;
         }
         return;
@@ -150,13 +167,10 @@ void execute_settings_action(int idx) {
                 fb_set_blank(!g_screen_on);
                 save_settings_conf();
                 break;
-            case 5: {
-                char next[32];
-                theme_next_name(next, sizeof(next));
-                apply_theme(next);
-                save_settings_conf();
+            case 5:
+                g_settings_subview = SETTINGS_VIEW_THEME_SCHEDULE;
+                g_selected_sub_item = 0;
                 break;
-            }
             case 6:
                 if (g_physical_nav_enabled) {
                     show_notice("Layout locked to List by Physical Nav", 2500);
@@ -171,8 +185,51 @@ void execute_settings_action(int idx) {
                 g_clean_wake = !g_clean_wake;
                 save_settings_conf();
                 break;
+            case 8:
+                g_font_size = (g_font_size + 1) % 3;
+                pthread_mutex_lock(&g_render_mutex); /* frees the scaled fonts the renderer may draw with */
+                theme_apply_font_size(g_font_size);
+                pthread_mutex_unlock(&g_render_mutex);
+                save_settings_conf();
+                break;
             default: break;
         }
+        return;
+    }
+
+    if (g_settings_subview == SETTINGS_VIEW_THEME_SCHEDULE) {
+        char next[32];
+        switch (idx) {
+            case 0:
+                theme_next_after(g_theme_manual, next, sizeof(next));
+                g_theme_auto = false;
+                apply_theme(next);
+                break;
+            case 1:
+                g_theme_auto = !g_theme_auto;
+                if (!g_theme_auto) apply_theme(g_theme_manual);
+                break;
+            case 2:
+                theme_next_after(g_theme_day, next, sizeof(next));
+                snprintf(g_theme_day, sizeof(g_theme_day), "%s", next);
+                break;
+            case 3:
+                theme_next_after(g_theme_night, next, sizeof(next));
+                snprintf(g_theme_night, sizeof(g_theme_night), "%s", next);
+                break;
+            case 4:
+                g_night_start_hour = (g_night_start_hour + 1) % 24;
+                fb_set_blank(!g_screen_on);
+                break;
+            case 5:
+                g_night_end_hour = (g_night_end_hour + 1) % 24;
+                fb_set_blank(!g_screen_on);
+                break;
+            default: return;
+        }
+        theme_schedule_tick(time(NULL));
+        save_settings_conf();
+        g_screen_dirty = true;
         return;
     }
 
@@ -204,6 +261,10 @@ void execute_settings_action(int idx) {
                 g_haptic_ms = g_haptic_ms == 0 ? 20 : g_haptic_ms == 20 ? 40 : g_haptic_ms == 40 ? 80 : 0;
                 save_settings_conf();
                 remote_haptic_tap();
+                break;
+            case 5:
+                g_home_key_activities = !g_home_key_activities;
+                save_settings_conf();
                 break;
             default: break;
         }
@@ -253,6 +314,11 @@ void execute_settings_action(int idx) {
                 g_suspend_countdown_start_ms = get_monotonic_ms();
                 g_selected_sub_item = 0;
                 break;
+            case 5:
+                g_battery_display = (g_battery_display + 1) % BATTERY_DISPLAY_COUNT;
+                save_settings_conf();
+                g_screen_dirty = true;
+                break;
             default: break;
         }
         return;
@@ -261,20 +327,7 @@ void execute_settings_action(int idx) {
     if (g_settings_subview == SETTINGS_VIEW_SYSTEM) {
         switch (idx) {
             case 0:
-                g_current_view = VIEW_PAIRING;
-                g_selected_pair_opt = 0;
-                g_unpair_confirm_active = false;
-                if (g_rf_fd >= 0) {
-                    uint8_t q_own[7] = {0x10, 0xFF, 0x83, 0xB5, 0x03, 0x00, 0x00};
-                    pthread_mutex_lock(&g_rf_write_mutex);
-                    if (write(g_rf_fd, q_own, sizeof(q_own)) < 0) {}
-                    pthread_mutex_unlock(&g_rf_write_mutex);
-                    usleep(10000);
-                    uint8_t q_hub[7] = {0x10, 0xFF, 0x83, 0xB5, 0x20, 0x00, 0x00};
-                    pthread_mutex_lock(&g_rf_write_mutex);
-                    if (write(g_rf_fd, q_hub, sizeof(q_hub)) < 0) {}
-                    pthread_mutex_unlock(&g_rf_write_mutex);
-                }
+                ui_open_pairing_screen();
                 break;
             case 1:
                 g_settings_subview = SETTINGS_VIEW_REBOOT;

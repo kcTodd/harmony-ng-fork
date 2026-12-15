@@ -109,6 +109,7 @@ export class HarmonyClientActivitiesDevices extends HarmonyClientCore {
         hasHttpToken: Boolean(dev.hasHttpToken),
         ...(isCombined ? {
           transports: Array.isArray(dev.transports) && dev.transports.length ? dev.transports : ['ir'],
+          plugins: (dev.plugins && typeof dev.plugins === 'object') ? dev.plugins : (dev.plugin ? { [dev.plugin]: dev.config || {} } : {}),
           http: dev.http || null,
           tcp: dev.tcp || null,
           mqttEnabled: false
@@ -203,6 +204,7 @@ export class HarmonyClientActivitiesDevices extends HarmonyClientCore {
         }
         return j;
       } catch (err) {
+        if (err.hubChanged) throw err; // not again over HTTP: that is the new Hub
         if (err.message && (err.message.includes('busy') || err.message.includes('Interlock'))) {
           throw err;
         }
@@ -220,6 +222,7 @@ export class HarmonyClientActivitiesDevices extends HarmonyClientCore {
         }
         return j;
       } catch (err) {
+        if (err.hubChanged) throw err; // not again over HTTP: that is the new Hub
         if (err.message && (err.message.includes('busy') || err.message.includes('Interlock'))) {
           throw err;
         }
@@ -242,7 +245,9 @@ export class HarmonyClientActivitiesDevices extends HarmonyClientCore {
       try {
         const j = await this.sendWsCommand('cancel_activity', {});
         if (j.ok) return j;
-      } catch (_) {}
+      } catch (err) {
+        if (err.hubChanged) throw err; // not again over HTTP: that is the new Hub
+      }
     }
     return this.postJson('/api/activity-cancel', {});
   }
@@ -279,20 +284,25 @@ export class HarmonyClientActivitiesDevices extends HarmonyClientCore {
      the key down until then. opts.live: a person's press on a remote view; the Hub drops it
      when it would go out late instead of sending it late. */
   async sendCommand(deviceId, command, action = 'tap', opts = {}) {
-    const live = opts && opts.live ? { live: true } : {};
+    const extra = {};
+    if (opts && opts.live) extra.live = true;
+    if (opts && opts.commandId) extra.commandId = String(opts.commandId);
+    if (opts && opts.transport) extra.transport = String(opts.transport);
+    if (opts && opts.plugin) extra.plugin = String(opts.plugin);
     if (this.isWsConnected()) {
       try {
         const res = await this.sendWsCommand('send_command', {
           deviceId: String(deviceId),
           command: String(command),
           cmdAction: String(action),
-          ...live
+          ...extra
         });
         if (res && res.ok === false) {
           throw new Error(res.error || 'WS send_command failed');
         }
         return { ok: true, ws: true };
       } catch (err) {
+        if (err.hubChanged) throw err; // not again over HTTP: that is the new Hub
         /* If WS socket is still connected, don't duplicate request over HTTP unless WS rejected */
         if (this.isWsConnected() && !err?.message?.includes('failed') && !err?.message?.includes('Unknown action')) {
           throw err;
@@ -303,7 +313,7 @@ export class HarmonyClientActivitiesDevices extends HarmonyClientCore {
       deviceId: String(deviceId),
       command: String(command),
       action: String(action),
-      ...live
+      ...extra
     });
   }
 

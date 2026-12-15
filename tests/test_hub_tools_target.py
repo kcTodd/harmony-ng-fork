@@ -41,8 +41,8 @@ FAKE_SSH = """#!/bin/sh
 for last; do :; done
 printf '%s\\n' "$last" >> "$FAKE_DIR/log"
 case "$last" in
+  *"-cf - /etc/passwd >/dev/null"*) exit "${FAKE_TAR_PROBE_RC:-0}" ;;  # the tar probe
   *"-cf -"*) cat "$FAKE_TAR"; exit 0 ;;
-  *"--help"*) exit "${FAKE_TAR_HELP_RC:-0}" ;;
   "uname -m") echo "$FAKE_MACHINE" ;;
   *ath0/address*) echo "$FAKE_MAC" ;;
   *"walk()"*) echo "2 99914b932bd37a50b983c5e7c90ae93b /data/resources/DeviceList.json" ;;  # stock files on the Hub
@@ -94,8 +94,31 @@ class BackupHubTarget(unittest.TestCase):
         self.assertEqual(list(self.backups.glob("*.tar")), [])
 
     def test_no_tar_is_a_failure(self):
-        os.environ["FAKE_TAR_HELP_RC"] = "1"  # no tar applet, and no local busybox to stage
+        os.environ["FAKE_TAR_PROBE_RC"] = "1"  # no working tar, and no local busybox to stage
         self.assertFalse(self.run_backup(), "a skipped backup was reported as done")
+
+    def test_staged_busybox_that_fails_is_removed(self):
+        # a local copy that does not run on this Hub must not stay in /tmp: the root tools would
+        # find it there and use it until the Hub reboots
+        bb = self.base / "payload" / "bin" / "busybox_stock"
+        bb.parent.mkdir(parents=True)
+        bb.write_bytes(b"not for this kernel")
+        os.environ["FAKE_TAR_PROBE_RC"] = "1"
+        self.assertFalse(self.run_backup())
+        cmds = self.commands()
+        self.assertIn("cat > /tmp/busybox && chmod 755 /tmp/busybox", cmds)
+        self.assertEqual(cmds[-1], "rm -f /tmp/busybox 2>/dev/null || true")
+
+    def test_checkout_stages_the_stock_build(self):
+        bb = self.base / "payload" / "bin"
+        bb.mkdir(parents=True)
+        (bb / "busybox").write_bytes(b"6.18 rescue copy")
+        self.assertIsNone(backup_hub.find_stock_busybox(self.base), "the Linux 6.18 build is never staged")
+        (bb / "busybox_stock").write_bytes(b"2017.05 build")
+        self.assertEqual(backup_hub.find_stock_busybox(self.base), bb / "busybox_stock")
+        (self.base / "tools" / "bin").mkdir(parents=True)
+        (self.base / "tools" / "bin" / "busybox").write_bytes(b"bundle")
+        self.assertEqual(backup_hub.find_stock_busybox(self.base), bb / "busybox_stock")
 
     def test_saves_wifi_host_keys_and_stock_boot_script(self):
         self.assertTrue(self.run_backup())
@@ -173,6 +196,13 @@ class BackupHubTarget(unittest.TestCase):
 class DeployHubTarget(unittest.TestCase):
     def make(self, machine: str = "mips", no_backup: bool = True, release: str = "6.18.65-harmony"):
         d = deploy_hub.HubDeployer(hub_host="hub.invalid", ssh_key="/nonexistent", no_backup=no_backup)
+        # the Hub binaries, so that a deploy goes past their check (a checkout has none before
+        # build/compile_all.sh)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d.bin_dir = pathlib.Path(tmp.name)
+        for b in deploy_hub.REQUIRED_HUB_BINARIES:
+            (d.bin_dir / b).write_bytes(elf_header(8))
         self.ssh: list[str] = []
 
         def fake_ssh(cmd: str) -> subprocess.CompletedProcess[str]:
@@ -184,6 +214,9 @@ class DeployHubTarget(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
         d.run_ssh = fake_ssh
+        # the binaries' platform, as the Hub's root without a mark (v4): a fresh checkout has
+        # no build/output/platform, and the deploy would stop at that check
+        d.local_platform = lambda: "v4"
         d.deploy_file_if_changed = lambda *a, **k: True
         return d
 
@@ -191,6 +224,7 @@ class DeployHubTarget(unittest.TestCase):
         out = io.StringIO()
         with mock.patch.object(deploy_hub.subprocess, "run",
                                side_effect=lambda cmd, *a, **k: subprocess.CompletedProcess(cmd, 1, "", "")), \
+             mock.patch.object(d, "build_web", return_value=True), \
              mock.patch.object(deploy_hub.time, "sleep", lambda s: None), \
              mock.patch("builtins.input", return_value="n"), \
              contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
@@ -222,14 +256,16 @@ class DeployHubTarget(unittest.TestCase):
 
     def test_failed_backup_stops_before_the_hub_is_touched(self):
         d = self.make(no_backup=False)
-        with mock.patch.object(backup_hub, "backup_hub", return_value=False):
+        with mock.patch.object(backup_hub, "backup_hub", return_value=False) as backup:
             self.assertFalse(self.deploy(d))
+        backup.assert_called_once()
         self.assertFalse(self.stopped(), "services stopped although no backup was made")
 
     def test_backup_exception_stops_too(self):
         d = self.make(no_backup=False)
-        with mock.patch.object(backup_hub, "backup_hub", side_effect=OSError("disk full")):
+        with mock.patch.object(backup_hub, "backup_hub", side_effect=OSError("disk full")) as backup:
             self.assertFalse(self.deploy(d))
+        backup.assert_called_once()
         self.assertFalse(self.stopped())
 
 

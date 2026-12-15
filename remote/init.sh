@@ -101,6 +101,13 @@ case "$1" in
         ;;
 esac
 
+# a factory reset started on the Linux 6.18 system, which put the stock kernel back and
+# restarted: the reset itself runs here, on the stock system (remote/factory_reset.sh)
+if [ -f /data/factory_reset_pending ] && [ -f /data/factory_reset.sh ]; then
+    rm -f /data/factory_reset_pending
+    exec sh /data/factory_reset.sh --confirm
+fi
+
 migrate_legacy_names
 rm -f /tmp/remote_stop /tmp/elite_stop 2>/dev/null || true
 
@@ -120,10 +127,17 @@ if [ -f /tmp/remote_supervisors.pid ]; then
 fi
 rm -f /tmp/remote_supervisors.pid 2>/dev/null || true
 
-# 0. Early watchdog neuter and neuter stock binaries
+# 0. Early watchdog neuter and neuter stock binaries (unless stock kernel has no compatible remote_ui)
 touch /etc/nowatchdog 2>/dev/null || true
+_k_maj=$(uname -r 2>/dev/null | cut -d. -f1)
+_pf=$(cat /data/platform 2>/dev/null)
+if [ "${_k_maj:-0}" -lt 5 ] && { [ ! -x /data/remote_ui ] || [ "$_pf" = "v4-time64" ]; }; then
+    chmod +x /usr/bin/hal /opt/luaworks/luaworks /opt/luadraws/luadraws 2>/dev/null || true
+    echo "$(date) Stock kernel without compatible remote_ui (platform=${_pf:-none}); keeping stock UI" >> "$LOG"
+    exit 0
+fi
 chmod -x /usr/bin/watchdog /usr/bin/hal /opt/luaworks/luaworks /opt/luadraws/luadraws 2>/dev/null || true
-killall -9 watchdog hal luaworks luadraws lua luajit 2>/dev/null || true
+killall -9 watchdog hal luaworks luadraws lua luajit luajit-2.0.0-beta10 2>/dev/null || true
 
 # Kernel auto-reboot on panic, oops, or hung D-state task
 echo 3 > /proc/sys/kernel/panic 2>/dev/null || true
@@ -133,7 +147,7 @@ echo 1 > /proc/sys/kernel/hung_task_panic 2>/dev/null || true
 
 # 1. Ensure USB Ethernet and Dropbear are active if USB connected
 chmod -x /usr/bin/usbhid 2>/dev/null || true
-POWERSOURCE="$(cat /sys/devices/platform/i2c_davinci.1/i2c-1/1-0048/tps6507x-juniper/powersource 2>/dev/null)"
+POWERSOURCE="$(cat /sys/bus/i2c/devices/1-0048/tps6507x-juniper/powersource 2>/dev/null)"
 if [ "$POWERSOURCE" = "usb" ] || [ -z "$POWERSOURCE" ]; then
     if [ ! -d /sys/class/net/usb0 ]; then
         /usr/bin/usbeth start &
@@ -151,21 +165,41 @@ fi
 
 # 2. Supervisor loop for remote_ui in background
 (
+    # The program $1 is a shared-library build (its loader /lib/ld-uClibc.so.0 is named in its
+    # first 1024 bytes, PT_INTERP) and this root file system has no such loader: it cannot start
+    # here (an older Linux 6.18 image under a /data that a newer one filled)
+    lib_missing() {
+        [ -e /lib/ld-uClibc.so.0 ] && return 1
+        dd if="$1" bs=1024 count=1 2>/dev/null | grep -q 'ld-uClibc'
+    }
     _fails=0
     _onbak=0
     while [ ! -f /tmp/remote_stop ]; do
         # The previous version, kept by an update as /data/remote_ui.bak, is started when
-        # /data/remote_ui is missing or failed 3 times in a row right after start. It runs through
-        # a link named remote_ui, so killall, pidof and the stop paths find it under that name.
-        # A run of a minute or more resets the count, and the next start tries /data/remote_ui.
+        # /data/remote_ui is missing, cannot start here (lib_missing) or failed 3 times in a row
+        # right after start. The last static build, kept as /data/remote_ui.static once a
+        # shared-library build replaced it (remote_rf_ota.c ota_install_remote_ui), is started when
+        # that one is missing or cannot start here either, or after 2 more failures. A fallback
+        # runs through a link named remote_ui, so killall, pidof and the stop paths find it under
+        # that name. A run of a minute or more resets the count, and the next start tries
+        # /data/remote_ui.
+        _cand=/data/remote_ui
+        _lim=3
+        if [ -x /data/remote_ui.bak ] && { [ ! -x /data/remote_ui ] || [ "$_fails" -ge 3 ] || lib_missing /data/remote_ui; }; then
+            _cand=/data/remote_ui.bak
+            _lim=5
+        fi
+        if [ -x /data/remote_ui.static ] && { [ ! -x "$_cand" ] || [ "$_fails" -ge "$_lim" ] || lib_missing "$_cand"; }; then
+            _cand=/data/remote_ui.static
+        fi
         _prog=/data/remote_ui
-        if [ -x /data/remote_ui.bak ] && { [ ! -x /data/remote_ui ] || [ "$_fails" -ge 3 ]; } &&
-           mkdir -p /tmp/remote_ui_fallback && ln -sf /data/remote_ui.bak /tmp/remote_ui_fallback/remote_ui; then
+        if [ "$_cand" != /data/remote_ui ] &&
+           mkdir -p /tmp/remote_ui_fallback && ln -sf "$_cand" /tmp/remote_ui_fallback/remote_ui; then
             _prog=/tmp/remote_ui_fallback/remote_ui
-            if [ "$_onbak" = 0 ]; then
-                echo "$(date) /data/remote_ui is missing or failed $_fails times in a row right after start: starting the previous version /data/remote_ui.bak" >> "$LOG"
+            if [ "$_onbak" != "$_cand" ]; then
+                echo "$(date) /data/remote_ui is missing, cannot start here or failed $_fails times in a row right after start: starting $_cand" >> "$LOG"
             fi
-            _onbak=1
+            _onbak=$_cand
         else
             _onbak=0
         fi

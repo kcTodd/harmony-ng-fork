@@ -373,6 +373,37 @@ class NetworkManagerScript(unittest.TestCase):
         self.assertEqual(out.count("ENSURE_WIFI"), 1)
         self.assertEqual(self.netlog().count("did not load"), 1, "logged once, not every cycle")
 
+    def test_corrupted_conf_resets_to_dhcp_enabled(self):
+        self.conf.write_text("CORRUPT_GARBAGE\n\x00\n")
+        out = self.run_sh('load_config; echo "EN=$ETH_ENABLED MODE=$ETH_MODE"')
+        self.assertIn("EN=1 MODE=dhcp\n", out)
+        saved = self.conf.read_text()
+        self.assertIn("ETH_ENABLED=1", saved)
+        self.assertIn('ETH_MODE="dhcp"', saved)
+
+    def test_onboard_eth_ignores_disabled_setting(self):
+        self.conf.write_text('ETH_ENABLED=0\nETH_MODE="dhcp"\n')
+        out = self.run_sh('is_pro_2400() { return 0; }\nload_config\necho "EN=$ETH_ENABLED"')
+        self.assertIn("EN=1\n", out)
+
+    def test_non_pro_onboard_eth_allows_disabled_setting(self):
+        self.conf.write_text('ETH_ENABLED=0\nETH_MODE="dhcp"\n')
+        out = self.run_sh(
+            'is_pro_2400() { return 1; }\n'
+            'is_onboard_eth() { return 0; }\n'
+            'load_config\necho "EN=$ETH_ENABLED"'
+        )
+        self.assertIn("EN=0\n", out)
+
+    def test_effective_netmask_preserves_dhcp_subnet(self):
+        mask_file = self.root / "tmp" / "udhcpc.eth1.mask"
+        mask_file.write_text("255.255.254.0\n")
+        out = self.run_sh('echo "M1=$(effective_netmask eth1)"')
+        self.assertIn("M1=255.255.254.0\n", out)
+        mask_file.unlink()
+        out = self.run_sh('echo "M2=$(effective_netmask eth1)"')
+        self.assertIn("M2=255.255.255.0\n", out)
+
     def test_adapter_fallback_cut_after_the_rename_is_finished(self):
         # killed after ath9k became ath0 (marker still there): the next cycle restarts Wi-Fi and
         # removes the marker, without touching the drivers again
@@ -446,6 +477,76 @@ class NetworkManagerScript(unittest.TestCase):
         self.udc(57)
         out = self.run_sh(self.PORT_STUBS + "is_onboard_eth() { return 0; }\ndo_boot")
         self.assertIn("START_ETH", out)
+
+    def test_get_hub_hostname_sanitization_and_fallbacks(self):
+        cfg_dir = self.root / "data" / "harmony" / "config"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        settings = cfg_dir / "settings.json"
+        etc_hostname = self.root / "etc" / "hostname"
+        # No settings.json and no /etc/hostname -> HarmonyHub
+        self.assertEqual(self.run_sh("get_hub_hostname").strip(), "HarmonyHub")
+        # Fallback to settings.json when /etc/hostname is absent
+        settings.write_text('{"hub_name": "Harmony Hub"}\n')
+        self.assertEqual(self.run_sh("get_hub_hostname").strip(), "HarmonyHub")
+        settings.write_text('{"hub_name": "Living/Room: Hub #1"}\n')
+        self.assertEqual(self.run_sh("get_hub_hostname").strip(), "Living-Room-Hub-1")
+        # /etc/hostname (written by hub_daemon) takes precedence over settings.json
+        etc_hostname.write_text("CustomFileHost\n")
+        self.assertEqual(self.run_sh("get_hub_hostname").strip(), "CustomFileHost")
+
+    def test_udhcpc_receives_configured_hostname(self):
+        cfg_dir = self.root / "data" / "harmony" / "config"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        (cfg_dir / "settings.json").write_text('{"hub_name": "Living Room Hub"}\n')
+        self.conf.write_text('ETH_ENABLED=0\nETH_MODE="dhcp"\n')
+        (self.root / "etc" / "wpa_supplicant.conf").write_text("network={}\n")
+        stubs = (
+            "load_config\n"
+            "ifconfig() { :; }\n"
+            "pidof() { return 0; }\n"
+            "sleep() { :; }\n"
+            "udhcpc() { echo \"UDHCPC:$*\" >> \"$LOG\"; }\n"
+            "ensure_wifi || true\n"
+            "command sleep 0.1\n"
+        )
+        self.run_sh(stubs)
+        self.assertIn("-x hostname:Living-Room-Hub", self.netlog())
+
+    def test_renew_dhcp_restarts_only_when_hostname_differs(self):
+        cfg_dir = self.root / "data" / "harmony" / "config"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        (cfg_dir / "settings.json").write_text('{"hub_name": "Bedroom Hub"}\n')
+        self.conf.write_text('ETH_ENABLED=0\nETH_MODE="dhcp"\n')
+        pid_file = self.root / "run" / "udhcpc.ath0.pid"
+        pid_file.write_text("12345\n")
+        proc_dir = self.root / "proc_fake" / "12345"
+        proc_dir.mkdir(parents=True, exist_ok=True)
+        (proc_dir / "cmdline").write_bytes(b"udhcpc\x00-i\x00ath0\x00-x\x00hostname:HarmonyHub\x00")
+        stubs = (
+            f"PROC_DIR='{self.root / 'proc_fake'}'\n"
+            "hostname() { echo \"HOSTNAME:$*\"; }\n"
+            "kill() { echo \"KILL:$*\"; return 0; }\n"
+            "udhcpc() { echo \"UDHCPC:$*\" >> \"$LOG\"; }\n"
+            "do_renew_dhcp\n"
+            "command sleep 0.1\n"
+        )
+        out = self.run_sh(stubs)
+        self.assertIn("HOSTNAME:Bedroom-Hub", out)
+        self.assertIn("KILL:-9 12345", out)
+        self.assertIn("-x hostname:Bedroom-Hub", self.netlog())
+        # When already running with the target hostname, do_renew_dhcp skips restart
+        (self.root / "tmp" / "harmony-network.log").write_text("")
+        pid_file.write_text("12345\n")
+        (proc_dir / "cmdline").write_bytes(b"udhcpc\x00-i\x00ath0\x00-x\x00hostname:Bedroom-Hub\x00")
+        out_same = self.run_sh(stubs)
+        self.assertNotIn("KILL:-9", out_same)
+        self.assertNotIn("UDHCPC:", self.netlog())
+        # Static mode never starts udhcpc
+        (self.root / "tmp" / "harmony-network.log").write_text("")
+        (proc_dir / "cmdline").write_bytes(b"udhcpc\x00-i\x00ath0\x00-x\x00hostname:HarmonyHub\x00")
+        self.conf.write_text('ETH_ENABLED=0\nETH_MODE="static"\nETH_IP="192.168.1.50"\n')
+        self.run_sh(stubs)
+        self.assertNotIn("UDHCPC:", self.netlog())
 
 
 if __name__ == "__main__":

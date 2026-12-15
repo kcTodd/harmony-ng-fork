@@ -7,7 +7,7 @@ tools/install_kernel6.py made at the switch (Windows, macOS, Linux; Python 3 and
 The backup's kernel + kernel2, root, data and cache partitions are written back byte for byte:
 the Hub is as it was at the switch (stock firmware, the Harmony-NG and settings of that day;
 what changed since is lost). The images go to the Hub's RAM (/tmp) first; the static rescue
-hub_util (LINK=static sh build/compile_all.sh util) checks them, makes every flash file system
+hub_util (TOOLCHAIN_VER=2017.05 LINK=static sh build/compile_all.sh util) checks them, makes every flash file system
 read-only, writes them and restarts the Hub (hub_util restore). Do not cut the power until the
 Hub is back on the stock firmware: a cut write leaves a Hub that needs the serial console.
 
@@ -27,7 +27,8 @@ HERE = pathlib.Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.append(str(HERE))
 import ssh_hostkeys  # noqa: E402
-from install_kernel6 import Hub, find_key  # noqa: E402
+import backup_location  # noqa: E402
+from install_kernel6 import Hub, backup_folder, find_key  # noqa: E402
 
 STOCK_PART = 0x500000   # the stock data and cache partitions
 
@@ -55,15 +56,18 @@ def main() -> None:
                     default=next((p for p in (HERE.parent / "build" / "output" / "kernel6" / "static" / "hub_util",
                                               HERE.parent / "kernel6" / "static" / "hub_util") if p.is_file()),
                                  HERE.parent / "build" / "output" / "kernel6" / "static" / "hub_util"),
-                    help="static hub_util (LINK=static sh build/compile_all.sh util; kernel6/static in a release bundle)")
+                    help="static hub_util (TOOLCHAIN_VER=2017.05 LINK=static sh build/compile_all.sh util; kernel6/static in a release bundle)")
     ap.add_argument("--factory-fresh", action="store_true", help="erase data and cache when the backup has none")
     ap.add_argument("--yes", "-y", action="store_true", help="do not ask")
     ssh_hostkeys.add_reset_option(ap, "the Hub")
+    backup_location.add_option(ap)
     a = ap.parse_args()
+    backup_location.use_option(a.backup_dir)
     if getattr(a, "reset_host_key", False):
         ssh_hostkeys.reset_host(a.host)
 
-    bk = a.backup
+    # where tools/install_kernel6.py wrote it
+    bk = backup_location.find(a.backup, backup_folder(), HERE.parent / "backups")
     for f in ("kernel.bin", "kernel2.bin", "root.bin"):
         if not (bk / f).is_file():
             raise SystemExit(f"Error: {bk / f} not found")
