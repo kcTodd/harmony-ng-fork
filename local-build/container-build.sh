@@ -23,11 +23,16 @@ step() { echo; echo "===== $* ====="; }
 build_remote() { step "Remote binaries (ARM)"; ./build/compile_all.sh remote; }
 build_hub() {
     step "Hub binaries (MIPS)"; ./build/compile_all.sh all
-    step "Static hub_util for install_kernel6.py"; LINK=static ./build/compile_all.sh util
+    step "Static tools for stock 2.6.31 Hubs (rescue hub_util, busybox_stock for the root tool)"
+    LINK=static TOOLCHAIN_VER=2017.05 ./build/compile_all.sh util
+    TOOLCHAIN_VER=2017.05 LINK=static ./build/build_busybox.sh mips
 }
 build_kernel() {
     step "Root file system parts"
     ./build/compile_all.sh util
+    # the static rescue BusyBox first: it shares its build folder with the shared-library one,
+    # whose .config build_rootfs6.sh reads afterwards
+    LINK=static ./build/build_busybox.sh mips
     ./build/build_busybox.sh mips
     ./build/build_minimal_dropbear.sh
     bash build/build_wpa_supplicant.sh
@@ -39,8 +44,7 @@ build_kernel() {
 build_webui() {
     step "Remote screen renderer (WebAssembly)"
     tools/remote_render/build.sh --wasm android-app/public/assets
-    step "Web UI (legacy)"
-    (cd android-app && npm ci)
+    step "Web UI (legacy) and the new app (/app/)"
     python3 build/build_webui.py --ui legacy
 }
 

@@ -18,4 +18,6 @@ runs reuse it. Results land where the upstream tools expect them (`build/output/
 so `python build/deploy_hub.py <HUB_IP>` and `python tools/install_kernel6.py <HUB_IP>` work from
 the Mac afterwards (they need Python 3.13+ on the Mac).
 
+The root tool's stock-Hub BusyBox (`payload/bin/busybox_stock`) is built by the `hub` target.
+
 Unlike `build/ci_build_all.sh`, this does not rewrite `VERSION`, so the working tree stays clean.
