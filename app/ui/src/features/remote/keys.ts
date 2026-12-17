@@ -1,12 +1,14 @@
 import { t, type MessageKey } from '../../lib/i18n/index.svelte';
 import { commandOf } from '../../lib/services/devices';
 import type { Activity, Device, DeviceCommand } from '../../lib/services/types';
-import { readSequence } from '../activities/sequence';
+import { activityDeviceIds } from '../activities/sequence';
 
 /** What a key sends: one command of one device. */
 export interface KeyBinding {
   readonly device: Device;
   readonly command: DeviceCommand;
+  /** The fixed value a saved button sends with a Home Assistant command (docs/API.md 12.4). */
+  readonly value?: number | string;
 }
 
 /** A key of the remote: its caption (also its name), what it sends and how a hold acts. */
@@ -123,6 +125,8 @@ const ROLES = {
     rank: 'nav',
     names: ['fastforward', 'ff', 'forward', 'ffwd', 'scanfwd', 'skipforward', 'nexttrack'],
   },
+  pageUp: { rank: 'nav', names: ['pageup', 'pgup'] },
+  pageDown: { rank: 'nav', names: ['pagedown', 'pgdown'] },
   record: { rank: 'nav', names: ['record', 'rec'] },
   dvr: { rank: 'nav', names: ['dvr', 'list', 'recordedtv', 'recordings'] },
   red: { rank: 'display', names: ['red', 'colorred', 'buttonred'] },
@@ -166,6 +170,8 @@ const LABELS: Readonly<Record<KeyRole, MessageKey>> = {
   pause: 'remote.key_pause',
   stop: 'remote.key_stop',
   fastForward: 'remote.key_fast_forward',
+  pageUp: 'remote.key_page_up',
+  pageDown: 'remote.key_page_down',
   record: 'remote.key_record',
   dvr: 'remote.key_dvr',
   red: 'remote.key_red',
@@ -218,14 +224,7 @@ export function commandNamed(device: Device, name: string): DeviceCommand | unde
  * An activity that names none (an older file) gets every device, as in the legacy remote.
  */
 export function activityDevices(activity: Activity, devices: readonly Device[]): Device[] {
-  const ids = new Set(activity.deviceIds.map(String));
-  for (const step of [
-    ...readSequence(activity.startSequence),
-    ...readSequence(activity.stopSequence),
-  ]) {
-    const id = String(step.deviceId ?? '');
-    if (id !== '' && id !== '0') ids.add(id);
-  }
+  const ids = new Set(activityDeviceIds(activity));
   return ids.size === 0 ? [...devices] : devices.filter((device) => ids.has(device.id));
 }
 
@@ -260,7 +259,8 @@ export function rankDevices(
 
 /**
  * The command each key sends, from the devices of the remote: the first device of the key's
- * rank that has one of its names. Each command goes to one key only.
+ * rank that has one of its names. Each command goes to one key only, except explicit page keys, which may also be
+ * used as the legacy channel fallback.
  */
 export function bindKeys(devices: readonly Device[]): KeyBindings {
   const of = (pattern: RegExp) => devices.filter((device) => describes(pattern, device));
@@ -280,7 +280,7 @@ export function bindRanked(ranked: Record<DeviceRank, readonly Device[]>): KeyBi
         .find((found) => found !== undefined);
       if (command === undefined) continue;
       const key = `${device.id}\n${command.name}`;
-      if (!taken.has(key)) {
+      if (!taken.has(key) || role === 'pageUp' || role === 'pageDown') {
         taken.add(key);
         bindings[role] = { device, command };
       }

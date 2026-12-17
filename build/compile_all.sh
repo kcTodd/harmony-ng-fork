@@ -239,6 +239,7 @@ build_daemon() {
         payload/source/plugin_ipc.c \
         payload/source/config_store.c \
         payload/source/bt_migrate.c \
+        payload/source/remote_map_compact.c \
         payload/source/config_sanitize.c \
         payload/source/orchestrator.c \
         payload/source/orchestrator_queue.c \
@@ -254,6 +255,7 @@ build_daemon() {
         payload/source/hw_action.c \
         payload/source/hw_hold.c \
         payload/source/hw_macro.c \
+        payload/source/bt_script.c \
         payload/source/ws_server.c \
         payload/source/state_watch.c \
         payload/source/device_state.c \
@@ -278,6 +280,8 @@ build_daemon() {
         payload/source/ha_catalog.c \
         payload/source/ha_bridge.c \
         payload/source/ha_bridge_daemon.c \
+        payload/source/ha_command.c \
+        payload/source/ha_command_daemon.c \
         $COMPAT_SRC -lpthread -lm
 }
 
