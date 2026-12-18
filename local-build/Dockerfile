@@ -43,6 +43,9 @@ RUN set -e; mkdir -p /opt/toolchains /opt/kbuild6; cd /tmp; \
 # depmod (kmod), which build_kernel6.sh runs as /sbin/depmod for the module sets
 RUN apt-get update && apt-get install -y --no-install-recommends kmod && rm -rf /var/lib/apt/lists/*
 
+# The cross compiler build_kernel6_remote.sh uses for the screen remotes' Linux 6.18 kernel
+RUN apt-get update && apt-get install -y --no-install-recommends gcc-arm-linux-gnueabi && rm -rf /var/lib/apt/lists/*
+
 ENV KERNEL_TARBALL=/opt/kbuild6/linux-${KVER}.tar.xz
 COPY container-build.sh /usr/local/bin/container-build.sh
 RUN chmod +x /usr/local/bin/container-build.sh

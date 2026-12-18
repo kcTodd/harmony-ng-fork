@@ -1,6 +1,6 @@
 #!/bin/bash
 # Runs inside the build container, with the repository mounted at /src.
-# Usage: container-build.sh [all|hub|remote|webui|kernel]   (default: all)
+# Usage: container-build.sh [all|hub|remote|remote-kernel|webui|kernel]   (default: all)
 # Follows the build order of the README ("Building from Source"). Unlike build/ci_build_all.sh it
 # does not rewrite VERSION, so the working tree stays clean apart from ignored build output.
 set -euo pipefail
@@ -21,6 +21,17 @@ what="${1:-all}"
 step() { echo; echo "===== $* ====="; }
 
 build_remote() { step "Remote binaries (ARM)"; ./build/compile_all.sh remote; }
+build_remote_kernel() {
+    # Docs: FIRST_INSTALL_REMOTE.md, sections 1 (Option B) and 8
+    step "Remote tools: BusyBox, SSH program copies"
+    ./build/build_busybox.sh arm                  # remote/bin/busybox (static, backup and rescue)
+    LINK=shared ./build/build_busybox.sh arm      # the root file system's BusyBox
+    ./build/build_minimal_dropbear.sh arm
+    for n in dropbear dropbearkey scp; do cp remote/bin/dropbearmulti_musl "remote/bin/$n"; done
+    # work folders in the container, as for the Hub (case-insensitive Mac disk, Finder files)
+    step "Remote Linux 6.18 kernel"; WORK=/var/tmp/kwork-remote bash build/build_kernel6_remote.sh
+    step "Remote root file system image"; STAGE=/var/tmp/rootfs6-remote bash build/build_rootfs6_remote.sh
+}
 build_hub() {
     step "Hub binaries (MIPS)"; ./build/compile_all.sh all
     step "Static tools for stock 2.6.31 Hubs (rescue hub_util, busybox_stock for the root tool)"
@@ -52,11 +63,12 @@ build_webui() {
 }
 
 case "$what" in
-    all) build_remote; build_hub; build_kernel; build_webui ;;
+    all) build_remote; build_remote_kernel; build_hub; build_kernel; build_webui ;;
     remote) build_remote ;;
+    remote-kernel) build_remote_kernel ;;
     hub) build_hub ;;
     kernel) build_kernel ;;
     webui) build_webui ;;
-    *) echo "unknown target: $what (all|hub|remote|webui|kernel)" >&2; exit 2 ;;
+    *) echo "unknown target: $what (all|hub|remote|remote-kernel|webui|kernel)" >&2; exit 2 ;;
 esac
 echo; echo "[+] Build '$what' finished. Output: build/output/ and payload/www/"
