@@ -46,6 +46,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends kmod && rm -rf 
 # The cross compiler build_kernel6_remote.sh uses for the screen remotes' Linux 6.18 kernel
 RUN apt-get update && apt-get install -y --no-install-recommends gcc-arm-linux-gnueabi && rm -rf /var/lib/apt/lists/*
 
+# ARM 2017.05 (32-bit time): busybox_stock, the BusyBox that runs on a stock 2.6.37 remote (its
+# backup in setup_remote.py and deploy_remote.py's /data/busybox there), as the release build does
+RUN set -e; cd /tmp; \
+    curl -fsSL --retry 3 -o tc.tar "https://toolchains.bootlin.com/downloads/releases/toolchains/armv5-eabi/tarballs/armv5-eabi--uclibc--stable-2017.05-toolchains-1-1.tar.bz2" \
+    && echo "9afe6d92b2fdb5eee75c90f776374d19aa1203d5679651b289a4030dc9982036  tc.tar" | sha256sum -c - \
+    && tar -xf tc.tar -C /opt/toolchains && rm tc.tar
+
 ENV KERNEL_TARBALL=/opt/kbuild6/linux-${KVER}.tar.xz
 COPY container-build.sh /usr/local/bin/container-build.sh
 RUN chmod +x /usr/local/bin/container-build.sh

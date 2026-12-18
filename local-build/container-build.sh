@@ -24,7 +24,8 @@ build_remote() { step "Remote binaries (ARM)"; ./build/compile_all.sh remote; }
 build_remote_kernel() {
     # Docs: FIRST_INSTALL_REMOTE.md, sections 1 (Option B) and 8
     step "Remote tools: BusyBox, SSH program copies"
-    ./build/build_busybox.sh arm                  # remote/bin/busybox (static, backup and rescue)
+    ./build/build_busybox.sh arm                  # remote/bin/busybox (static, 64-bit time: Linux 6.18)
+    TOOLCHAIN_VER=2017.05 ./build/build_busybox.sh arm  # remote/bin/busybox_stock (runs on the stock kernel)
     LINK=shared ./build/build_busybox.sh arm      # the root file system's BusyBox
     ./build/build_minimal_dropbear.sh arm
     for n in dropbear dropbearkey scp; do cp remote/bin/dropbearmulti_musl "remote/bin/$n"; done
